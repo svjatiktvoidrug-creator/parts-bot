@@ -1,3 +1,4 @@
+import asyncio
 import base64
 import html
 import logging
@@ -500,13 +501,15 @@ def build_parts_keyboard(model_key, selected, show_all=False):
             continue
         name, art = part
         mark = "✅ " if part_id in selected else ""
-        label = f"{mark}{name} (Арт. {art})" if (art and part_id != "pp") else f"{mark}{name}"
+        shown = name + " + тагон" if tagon_for(model_key, name) else name
+        label = f"{mark}{shown} (Арт. {art})" if art else f"{mark}{shown}"
         keyboard.append([InlineKeyboardButton(label, callback_data=f"toggle_{part_id}")])
     if show_all:
         keyboard.append([InlineKeyboardButton("⬆️ Тільки основні", callback_data="show_main")])
     else:
         keyboard.append([InlineKeyboardButton("📂 Інші запчастини", callback_data="show_all")])
-    keyboard.append([InlineKeyboardButton("📝 Інше", callback_data="other_part")])
+    if show_all:
+        keyboard.append([InlineKeyboardButton("📝 Інше", callback_data="other_part")])
     keyboard.append([InlineKeyboardButton("✏️ Ввести IMEI вручну", callback_data="imei_manual")])
     keyboard.append([InlineKeyboardButton("⬅️ Назад до вибору моделі", callback_data="back_to_models")])
     keyboard.append([InlineKeyboardButton("✔️ Підтвердити замовлення", callback_data="confirm_parts")])
@@ -531,8 +534,6 @@ def selected_items(data):
 
 def item_to_text(item, model_key=None):
     name, art = item
-    if name == REGLUE_NAME:
-        return name
     text = f"{name} (Арт. {art})" if art else name
     if model_key and tagon_for(model_key, name):
         text += " + тагон"
@@ -572,22 +573,45 @@ def luhn_ok(number):
 def build_vision_prompt():
     models = "\n".join(f"{k} = {v}" for k, v in IPHONE_MODELS_DICT.items() if k != "iphone_custom")
     return (
-        "На фото стікер або коробка телефона. Знайди: 1) IMEI (15 цифр; підписи IMEI, IMEI 1, IMEI 2 "
-        "або цифри під штрихкодом); 2) модель iPhone. "
+        "На фото задня панель телефона з наклейками сервісу. Знайди ВНИЗУ білу наклейку зі штрихкодом. "
+        "На ній зазвичай: 1) назва моделі без слова iPhone, наприклад «15 128 black used» або "
+        "«15 Pro 1TB Natural Titanium (eSim) used» або «12 Pro 256 Graphite used»; "
+        "2) під нею номер з 15 цифр - це IMEI; перепиши його РІВНО так, як надруковано, разом з літерою в кінці, якщо вона є (наприклад 353354144270596t); "
+        "3) під штрихкодом інший номер, який починається на 3000 - це НЕ IMEI, ігноруй його. "
+        "Наклейки з рукописним текстом (ручкою) ігноруй.\n\n"
         "Відповідь суворо в такому форматі, без зайвого тексту:\n"
-        "IMEI: <15 цифр> (кожен IMEI з нового рядка; якщо не видно - не пиши рядок)\n"
+        "IMEI: <15 цифр>\n"
         "MODEL: <ключ зі списку нижче або UNKNOWN>\n\n"
-        "Модель визначай за написом на стікері (назва моделі, об'єм, номер моделі Axxxx). "
-        "Не вгадуй: якщо це не iPhone або модель не видно впевнено - пиши MODEL: UNKNOWN. "
-        "Погано видимі цифри IMEI не вгадуй. Серійний номер не потрібен.\n\n"
+        "Якщо на наклейці є IMEI 1 та IMEI 2 - напиши обидва рядками IMEI. "
+        "Цифри читай дуже уважно по одній, не вгадуй. "
+        "Модель визначай за назвою на наклейці; слова Pro, Pro Max, Plus, mini, Air обов'язково враховуй "
+        "(«15 Pro» це iphone_15_pro, а не iphone_15). "
+        "Якщо це явно не iPhone - пиши MODEL: UNKNOWN.\n\n"
         "Ключі моделей:\n" + models
     )
 
 
+async def _vision_call(client, raw_b64, attempt):
+    resp = await client.messages.create(
+        model=IMEI_MODEL,
+        max_tokens=300,
+        messages=[{
+            "role": "user",
+            "content": [
+                {"type": "image", "source": {"type": "base64", "media_type": "image/jpeg", "data": raw_b64}},
+                {"type": "text", "text": build_vision_prompt()},
+            ],
+        }],
+    )
+    text = "".join(b.text for b in resp.content if getattr(b, "type", "") == "text")
+    logger.info(f"Sticker read attempt {attempt}: {text!r}")
+    return text
+
+
 async def read_sticker(bot, file_id):
-    """Reads IMEI(s) and iPhone model key from a sticker photo.
-    Returns {"imeis": [...valid IMEIs...], "model_key": key or None}."""
-    result = {"imeis": [], "model_key": None}
+    """Reads IMEI(s) and iPhone model key from a sticker photo (two parallel reads for reliability).
+    Returns {"imeis": [...valid IMEIs...], "model_key": key or None, "bad_imeis": [...15-digit but failed checksum...]}."""
+    result = {"imeis": [], "model_key": None, "bad_imeis": []}
     api_key = os.environ.get("ANTHROPIC_API_KEY")
     if not api_key or AsyncAnthropic is None:
         logger.warning("ANTHROPIC_API_KEY is not set or anthropic is not installed")
@@ -595,33 +619,35 @@ async def read_sticker(bot, file_id):
     try:
         tg_file = await bot.get_file(file_id)
         raw = bytes(await tg_file.download_as_bytearray())
+        raw_b64 = base64.b64encode(raw).decode()
         client = AsyncAnthropic(api_key=api_key, timeout=40.0)
-        resp = await client.messages.create(
-            model=IMEI_MODEL,
-            max_tokens=300,
-            messages=[{
-                "role": "user",
-                "content": [
-                    {"type": "image", "source": {
-                        "type": "base64", "media_type": "image/jpeg",
-                        "data": base64.b64encode(raw).decode(),
-                    }},
-                    {"type": "text", "text": build_vision_prompt()},
-                ],
-            }],
+        outputs = await asyncio.gather(
+            _vision_call(client, raw_b64, 1), _vision_call(client, raw_b64, 2),
+            return_exceptions=True,
         )
-        text = "".join(b.text for b in resp.content if getattr(b, "type", "") == "text")
     except Exception as e:
         logger.error(f"Sticker read error: {e}")
         return result
-    found = []
-    for num in re.findall(r"(?<![0-9])[0-9]{15}(?![0-9])", text):
-        if luhn_ok(num) and num not in found:
-            found.append(num)
-    result["imeis"] = found[:2]
-    m = re.search(r"MODEL:\s*([a-z0-9_]+)", text)
-    if m and m.group(1) in IPHONE_PARTS:
-        result["model_key"] = m.group(1)
+    texts = []
+    for out in outputs:
+        if isinstance(out, Exception):
+            logger.error(f"Sticker read attempt failed: {out}")
+        else:
+            texts.append(out)
+    valid, bad, models = {}, [], []
+    for text in texts:
+        for num in re.findall(r"(?<![0-9A-Za-z])[0-9]{15}[A-Za-z]?(?![0-9A-Za-z])", text):
+            if luhn_ok(num[:15]):
+                valid[num] = valid.get(num, 0) + 1
+            elif num not in bad:
+                bad.append(num)
+        m = re.search(r"MODEL:\s*([a-z0-9_]+)", text)
+        if m and m.group(1) in IPHONE_PARTS:
+            models.append(m.group(1))
+    result["imeis"] = [n for n, _ in sorted(valid.items(), key=lambda kv: -kv[1])][:2]
+    result["bad_imeis"] = [n for n in bad if n not in valid][:2]
+    if models:
+        result["model_key"] = max(set(models), key=models.count)
     return result
 
 
@@ -735,7 +761,12 @@ async def receive_sticker_photo(update: Update, context: ContextTypes.DEFAULT_TY
     context.user_data["iphone_model_key"] = model_key
     context.user_data["selected_parts"] = []
     context.user_data["show_all"] = False
-    note = "" if info["imeis"] else "⚠️ IMEI не вдалося прочитати - натисніть «✏️ Ввести IMEI вручну».\n\n"
+    if info["imeis"]:
+        note = ""
+    elif info.get("bad_imeis"):
+        note = f"⚠️ Бот прочитав {info['bad_imeis'][0]}, але цей номер не пройшов перевірку - ймовірно, помилка зчитування. Натисніть «✏️ Ввести IMEI вручну».\n\n"
+    else:
+        note = "⚠️ IMEI не вдалося прочитати - натисніть «✏️ Ввести IMEI вручну».\n\n"
     await update.message.reply_text(
         "✅ Фото отримано! Модель визначено автоматично - перевірте її.\n\n" + note + parts_screen_text(context.user_data),
         reply_markup=build_parts_keyboard(model_key, [], False)
@@ -767,12 +798,13 @@ async def imei_manual_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def imei_manual_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    digits = re.sub(r"[^0-9]", "", update.message.text)
-    if len(digits) != 15:
-        await update.message.reply_text("⚠️ IMEI має містити рівно 15 цифр. Спробуйте ще раз:")
+    m = re.search(r"(?<![0-9A-Za-z])[0-9]{15}[A-Za-z]?(?![0-9A-Za-z])", update.message.text.replace(" ", ""))
+    if not m:
+        await update.message.reply_text("⚠️ IMEI має містити 15 цифр (можна з літерою в кінці, як на стікері). Спробуйте ще раз:")
         return IMEI_MANUAL
+    digits = m.group(0)
     context.user_data["imeis"] = [digits]
-    warn = "" if luhn_ok(digits) else "\n⚠️ Контрольна цифра не збігається - перевірте, чи немає помилки."
+    warn = "" if luhn_ok(digits[:15]) else "\n⚠️ Контрольна цифра не збігається - перевірте, чи немає помилки."
     model_key = context.user_data.get("iphone_model_key")
     if model_key and context.user_data.get("iphone_model"):
         await update.message.reply_text(
@@ -855,7 +887,10 @@ async def toggle_part(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return CHOOSE_IPHONE_MODEL
 
     if query.data == "other_part":
-        await query.edit_message_text("📝 Напишіть що саме потрібно замовити (назва, артикул, або опис):")
+        await query.edit_message_text(
+            "📝 Напишіть що саме потрібно замовити (назва, артикул, або опис):",
+            reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("⬅️ Назад до запчастин", callback_data="back_to_parts")]])
+        )
         return OTHER_PART_TEXT
 
     if query.data in ("show_all", "show_main"):
@@ -890,6 +925,17 @@ async def toggle_part(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await query.edit_message_text(
         parts_screen_text(context.user_data),
         reply_markup=build_parts_keyboard(model_key, selected, context.user_data.get("show_all", False))
+    )
+    return CHOOSE_IPHONE_PARTS
+
+
+async def back_to_parts(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    await query.answer()
+    model_key = context.user_data.get("iphone_model_key", "")
+    await query.edit_message_text(
+        parts_screen_text(context.user_data),
+        reply_markup=build_parts_keyboard(model_key, context.user_data.get("selected_parts", []), context.user_data.get("show_all", False))
     )
     return CHOOSE_IPHONE_PARTS
 
@@ -938,19 +984,26 @@ async def confirm_order(update: Update, context: ContextTypes.DEFAULT_TYPE):
     data = context.user_data
     items = data.get("parts_items") or [(p, None) for p in data.get("parts_list", [])]
     blocks = []
-    for n, (name, art) in enumerate(items, start=1):
-        short = short_type(name)
-        lines = [f"{n}. {esc(short or name)}"]
-        if short and short != name:
-            lines.append(esc(name))
+    n = 0
+    from_list = bool(data.get("parts_items"))
+    for name, art in items:
+        n += 1
+        if from_list and not name.startswith("📝"):
+            line = f"{n}) <b>{esc(name)}</b>"
+        else:
+            line = f"{n}) {esc(name)}"
         if art:
-            lines.append(f"Артикул: {art}")
-        tag = tagon_for(data.get("iphone_model_key", ""), name) if data.get("parts_items") else None
+            line += f" - <code>{art}</code>"
+        blocks.append(line)
+        tag = tagon_for(data.get("iphone_model_key", ""), name) if from_list else None
         if tag:
-            lines.append(f"➕ Тагон Luban\nАртикул: {tag['luban']}")
-            lines.append(f"⚠️ Якщо тагону Luban немає - замовити тагон JCID\nАртикул: {tag['jcid']}")
-        blocks.append("\n".join(lines))
-    parts_text = "\n\n".join(blocks)
+            n += 1
+            blocks.append(f"{n}) Тагон Luban - <code>{tag['luban']}</code>")
+            blocks.append(
+                "⚠️ Якщо тагону Luban немає - замовити тагон JCID\n"
+                f"Артикул: <code>{tag['jcid']}</code>"
+            )
+    parts_text = "<b>Потрібно замовити 👇</b>\n\n" + "\n\n".join(blocks)
     model = data.get("iphone_model") or ""
     if model.startswith("iPhone "):
         model = model[len("iPhone "):]
@@ -1415,7 +1468,10 @@ def main():
                 CallbackQueryHandler(imei_manual_start, pattern="^imei_manual$"),
                 CallbackQueryHandler(toggle_part, pattern="^(toggle_|confirm_parts|other_part|back_to_models|show_all|show_main)"),
             ],
-            OTHER_PART_TEXT: [MessageHandler(filters.TEXT & ~filters.COMMAND, other_part_text)],
+            OTHER_PART_TEXT: [
+                CallbackQueryHandler(back_to_parts, pattern="^back_to_parts$"),
+                MessageHandler(filters.TEXT & ~filters.COMMAND, other_part_text),
+            ],
             CUSTOM_MODEL_TEXT: [
                 CallbackQueryHandler(choose_iphone_model, pattern="^model_"),
                 MessageHandler(filters.TEXT & ~filters.COMMAND, custom_model_text),
