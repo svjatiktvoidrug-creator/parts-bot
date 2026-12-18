@@ -702,13 +702,10 @@ def build_order_summary(data):
 
 def get_main_menu(user_id=None):
     buttons = [
+        [KeyboardButton("🤝 Погодження ремонтів")],
         [KeyboardButton("🛒 Замовити запчастину")],
         [KeyboardButton("📋 Історія заміни запчастин")],
-        [KeyboardButton("🤝 Погодження ремонтів")],
-        [KeyboardButton("⏳ Очікую запчастин")],
     ]
-    if user_id and int(user_id) == TEAM_LEAD_ID:
-        buttons.append([KeyboardButton("👑 Очікування запчастин майстрів")])
     return ReplyKeyboardMarkup(buttons, resize_keyboard=True)
 
 
@@ -1115,27 +1112,40 @@ async def history_photo(update: Update, context: ContextTypes.DEFAULT_TYPE):
     file_id = update.message.photo[-1].file_id
     context.user_data["history_photo_id"] = file_id
     wait_msg = await update.message.reply_text("⏳ Зчитую IMEI з фото...")
-    info = await read_sticker(context.bot, file_id)
-    imeis = info["imeis"]
+    info = await read_approval_sticker(context.bot, file_id)
+    imeis = info["imeis"] or info["bad_imeis"]
     context.user_data["imeis"] = imeis
+    context.user_data["history_device"] = info["device"]
     try:
         await wait_msg.delete()
     except Exception:
         pass
-    imei_note = ("\n📱 Імей телефону: " + ", ".join(imeis)) if imeis else ""
-    await update.message.reply_text(f"✅ Фото отримано!{imei_note}\n\nЩо саме потрібно перевірити? Напишіть текстом:")
+    note = ""
+    if info["device"]:
+        note += f"\n📱 Модель: {info['device']}"
+    if imeis:
+        note += "\n➡️ Імей телефону: " + ", ".join(imeis)
+    await update.message.reply_text(f"✅ Фото отримано!{note}\n\nЩо саме потрібно перевірити? Напишіть текстом:")
     return HISTORY_TEXT
 
 
 async def history_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
     check_text = update.message.text.strip()
+    if len(check_text) > APPROVAL_TEXT_LIMIT:
+        await update.message.reply_text(f"⚠️ Забагато тексту ({len(check_text)} символів). Скоротіть до {APPROVAL_TEXT_LIMIT} і надішліть ще раз.")
+        return HISTORY_TEXT
     data = context.user_data
-    group_message = (
-        "ЗАПИТ НА ІСТОРІЮ ЗАМІНИ ЗАПЧАСТИН\n\n"
-        f"Працівник: {esc(data.get('employee_name', ''))}\n"
-        f"{imei_lines_html(data.get('imeis', []))}"
-        f"Що перевірити: {esc(check_text)}"
-    )
+    lines = [
+        '🔷 <b>Запит "подивитись що мінялось":</b>',
+        "",
+        f"Майстер: <code>{esc(data.get('employee_name', ''))}</code>",
+    ]
+    if data.get("history_device"):
+        lines.append(f"📱 <b>Модель:</b> {esc(data['history_device'])}")
+    for i, num in enumerate(data.get("imeis", [])):
+        lines.append(f"➡️ Імей телефону{'' if i == 0 else ' ' + str(i + 1)}: <code>{esc(num)}</code>")
+    lines += ["", "Опис від майстра:", esc(check_text)]
+    group_message = "\n".join(lines)
     try:
         await context.bot.send_photo(
             chat_id=HISTORY_CHAT_ID,
@@ -1259,12 +1269,20 @@ async def read_approval_sticker(bot, file_id):
     return result
 
 
+APR_BTN_SUPPLIER = "📦 Постачальник"
+APR_BTN_TRADEIN = "🔄 Trade-in"
+APR_BTN_CANCEL = "❌ Скасувати"
+
+
 def approval_dept_keyboard():
-    return InlineKeyboardMarkup([
-        [InlineKeyboardButton("📦 Постачальник", callback_data="apr_supplier")],
-        [InlineKeyboardButton("🔄 Trade-in", callback_data="apr_tradein")],
-        [InlineKeyboardButton("❌ Скасувати", callback_data="apr_cancel")],
-    ])
+    return ReplyKeyboardMarkup(
+        [[KeyboardButton(APR_BTN_SUPPLIER)], [KeyboardButton(APR_BTN_TRADEIN)], [KeyboardButton(APR_BTN_CANCEL)]],
+        resize_keyboard=True,
+    )
+
+
+def approval_cancel_reply():
+    return ReplyKeyboardMarkup([[KeyboardButton(APR_BTN_CANCEL)]], resize_keyboard=True)
 
 
 def approval_cancel_keyboard():
@@ -1278,27 +1296,37 @@ async def approval_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text("⚠️ Спочатку введіть /start")
         return ConversationHandler.END
     context.user_data.clear()
-    await update.message.reply_text("🤝 Погодження ремонту\n\nКому надіслати запит?", reply_markup=approval_dept_keyboard())
+    await update.message.reply_text("🤝 Погодження ремонту\n\nКому надіслати запит? 👇", reply_markup=approval_dept_keyboard())
     return APR_DEPT
 
 
 async def approval_choose_dept(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    query = update.callback_query
-    await query.answer()
-    key = query.data.replace("apr_", "")
-    if key not in APPROVAL_THREADS:
+    text = (update.message.text or "").strip()
+    if text == APR_BTN_CANCEL:
+        return await approval_cancel_text(update, context)
+    key = {APR_BTN_SUPPLIER: "supplier", APR_BTN_TRADEIN: "tradein"}.get(text)
+    if not key:
+        await update.message.reply_text("Оберіть відділ кнопкою внизу 👇", reply_markup=approval_dept_keyboard())
         return APR_DEPT
     context.user_data["apr_dept"] = key
-    await query.edit_message_text(
+    await update.message.reply_text(
         f"📍 Відділ: {APPROVAL_THREADS[key][1]}\n\n📸 Надішліть фото стікера з IMEI:",
-        reply_markup=approval_cancel_keyboard(),
+        reply_markup=approval_cancel_reply(),
     )
     return APR_PHOTO
 
 
+async def approval_cancel_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    context.user_data.clear()
+    await update.message.reply_text("❌ Скасовано.", reply_markup=get_main_menu(str(update.effective_user.id)))
+    return ConversationHandler.END
+
+
 async def approval_photo(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not update.message.photo:
-        await update.message.reply_text("⚠️ Надішліть саме фото стікера.", reply_markup=approval_cancel_keyboard())
+        if (update.message.text or "").strip() == APR_BTN_CANCEL:
+            return await approval_cancel_text(update, context)
+        await update.message.reply_text("⚠️ Надішліть саме фото стікера.", reply_markup=approval_cancel_reply())
         return APR_PHOTO
     file_id = update.message.photo[-1].file_id
     context.user_data["apr_photo"] = file_id
@@ -1329,7 +1357,7 @@ async def approval_photo(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not info["imeis"] and info["bad_imeis"]:
         lines.append("\n⚠️ IMEI не пройшов перевірку - ймовірно, помилка зчитування. Якщо щось не так, скасуйте й надішліть фото ще раз.")
     lines.append("\n✍️ Тепер опишіть, який ремонт потрібно погодити:")
-    await update.message.reply_text("\n".join(lines), reply_markup=approval_cancel_keyboard())
+    await update.message.reply_text("\n".join(lines), reply_markup=approval_cancel_reply())
     return APR_TEXT
 
 
@@ -1363,13 +1391,15 @@ def build_approval_caption(problem, device, imeis, worker_id, surname, username)
 
 async def approval_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
     text = (update.message.text or "").strip()
+    if text == APR_BTN_CANCEL:
+        return await approval_cancel_text(update, context)
     if any(t in text for t in MENU_TEXTS):
-        await update.message.reply_text("Ви в процесі погодження. Натисніть «❌ Скасувати» або допишіть опис ремонту.", reply_markup=approval_cancel_keyboard())
+        await update.message.reply_text("Ви в процесі погодження. Натисніть «❌ Скасувати» або допишіть опис ремонту.", reply_markup=approval_cancel_reply())
         return APR_TEXT
     if len(text) > APPROVAL_TEXT_LIMIT:
         await update.message.reply_text(
             f"⚠️ Забагато тексту ({len(text)} символів). Скоротіть до {APPROVAL_TEXT_LIMIT} і надішліть ще раз.",
-            reply_markup=approval_cancel_keyboard(),
+            reply_markup=approval_cancel_reply(),
         )
         return APR_TEXT
     user = update.effective_user
@@ -1797,9 +1827,9 @@ def main():
     approval_conv = ConversationHandler(
         entry_points=[MessageHandler(filters.TEXT & filters.Regex("Погодження ремонтів"), approval_start)],
         states={
-            APR_DEPT: [CallbackQueryHandler(approval_choose_dept, pattern="^apr_(supplier|tradein)$")],
+            APR_DEPT: [MessageHandler(filters.TEXT & ~filters.COMMAND, approval_choose_dept)],
             APR_PHOTO: [
-                MessageHandler(filters.PHOTO, approval_photo),
+                MessageHandler(filters.PHOTO | (filters.TEXT & ~filters.COMMAND), approval_photo),
                 CallbackQueryHandler(approval_skip, pattern="^apr_skip$"),
             ],
             APR_TEXT: [MessageHandler(filters.TEXT & ~filters.COMMAND, approval_text)],
