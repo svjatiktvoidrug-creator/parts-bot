@@ -4,7 +4,7 @@ import html
 import logging
 import os
 import re
-from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup, ReplyKeyboardMarkup, KeyboardButton
+from telegram import InputMediaPhoto, InputMediaVideo, Update, InlineKeyboardButton, InlineKeyboardMarkup, ReplyKeyboardMarkup, KeyboardButton
 from telegram.ext import (
     ApplicationBuilder, CommandHandler, MessageHandler, CallbackQueryHandler,
     ConversationHandler, filters, ContextTypes, PicklePersistence
@@ -70,7 +70,8 @@ except ImportError:
 WAITING_PARTS_MENU = 15
 (UNBIND_PHOTO, UNBIND_PART_REMOVE, UNBIND_PART_ADD) = range(12, 15)
 (IMEI_MANUAL,) = range(15, 16)
-(APR_DEPT, APR_PHOTO, APR_TEXT) = range(16, 19)
+(APR_DEPT, APR_PHOTO, APR_TEXT, APR_MEDIA) = range(16, 20)
+APR_MAX_MEDIA = 9
 
 IPHONE_MODELS_ROWS = [
     [("iphone_xr", "iPhone XR"), ("iphone_x", "iPhone X"), ("iphone_xs", "iPhone XS")],
@@ -1272,11 +1273,20 @@ async def read_approval_sticker(bot, file_id):
 APR_BTN_SUPPLIER = "📦 Постачальник"
 APR_BTN_TRADEIN = "🔄 Trade-in"
 APR_BTN_CANCEL = "❌ Скасувати"
+APR_BTN_DONE = "✅ Готово"
+APR_BTN_NOMEDIA = "➡️ Без фото"
 
 
 def approval_dept_keyboard():
     return ReplyKeyboardMarkup(
         [[KeyboardButton(APR_BTN_SUPPLIER)], [KeyboardButton(APR_BTN_TRADEIN)], [KeyboardButton(APR_BTN_CANCEL)]],
+        resize_keyboard=True,
+    )
+
+
+def approval_media_reply():
+    return ReplyKeyboardMarkup(
+        [[KeyboardButton(APR_BTN_DONE), KeyboardButton(APR_BTN_NOMEDIA)], [KeyboardButton(APR_BTN_CANCEL)]],
         resize_keyboard=True,
     )
 
@@ -1356,16 +1366,25 @@ async def approval_photo(update: Update, context: ContextTypes.DEFAULT_TYPE):
         lines.append(f"IMEI{'' if i == 0 else ' ' + str(i + 1)}: {num}")
     if not info["imeis"] and info["bad_imeis"]:
         lines.append("\n⚠️ IMEI не пройшов перевірку - ймовірно, помилка зчитування. Якщо щось не так, скасуйте й надішліть фото ще раз.")
-    lines.append("\n✍️ Тепер опишіть, який ремонт потрібно погодити:")
-    await update.message.reply_text("\n".join(lines), reply_markup=approval_cancel_reply())
-    return APR_TEXT
+    context.user_data["apr_media"] = []
+    lines.append(f"\n📷 Тепер надішліть фото або відео проблеми (до {APR_MAX_MEDIA}). Коли все надіслали - натисніть «{APR_BTN_DONE}». Якщо підтвердження не потрібне - «{APR_BTN_NOMEDIA}».")
+    await update.message.reply_text("\n".join(lines), reply_markup=approval_media_reply())
+    return APR_MEDIA
 
 
 async def approval_skip(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
     await query.answer()
-    await query.edit_message_text("✍️ Опишіть, який ремонт потрібно погодити (вкажіть модель і IMEI в тексті):", reply_markup=approval_cancel_keyboard())
-    return APR_TEXT
+    context.user_data["apr_media"] = []
+    context.user_data["apr_imeis"] = []
+    context.user_data["apr_device"] = ""
+    await query.edit_message_text("Добре, без розпізнавання.")
+    await context.bot.send_message(
+        chat_id=query.message.chat_id,
+        text=f"📷 Надішліть фото або відео проблеми (до {APR_MAX_MEDIA}) і натисніть «{APR_BTN_DONE}», або «{APR_BTN_NOMEDIA}». Модель і IMEI вкажіть в описі.",
+        reply_markup=approval_media_reply(),
+    )
+    return APR_MEDIA
 
 
 async def approval_cancel_cb(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -1375,6 +1394,31 @@ async def approval_cancel_cb(update: Update, context: ContextTypes.DEFAULT_TYPE)
     await query.edit_message_text("❌ Скасовано.")
     await context.bot.send_message(chat_id=query.message.chat_id, text="Головне меню 👇", reply_markup=get_main_menu(str(update.effective_user.id)))
     return ConversationHandler.END
+
+
+async def approval_media(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    msg = update.message
+    media = context.user_data.setdefault("apr_media", [])
+    text = (msg.text or "").strip()
+    if text == APR_BTN_CANCEL:
+        return await approval_cancel_text(update, context)
+    if text in (APR_BTN_DONE, APR_BTN_NOMEDIA):
+        if text == APR_BTN_NOMEDIA:
+            media.clear()
+        await msg.reply_text("✍️ Тепер опишіть, який ремонт потрібно погодити:", reply_markup=approval_cancel_reply())
+        return APR_TEXT
+    if msg.photo:
+        media.append(("photo", msg.photo[-1].file_id))
+    elif msg.video:
+        media.append(("video", msg.video.file_id))
+    else:
+        await msg.reply_text("⚠️ Надішліть фото або відео, або натисніть кнопку внизу.", reply_markup=approval_media_reply())
+        return APR_MEDIA
+    if len(media) >= APR_MAX_MEDIA:
+        await msg.reply_text(f"📷 Прийнято {len(media)} (максимум). Тепер опишіть, який ремонт потрібно погодити:", reply_markup=approval_cancel_reply())
+        return APR_TEXT
+    await msg.reply_text(f"📷 Прийнято: {len(media)}. Надсилайте ще або натисніть «{APR_BTN_DONE}».", reply_markup=approval_media_reply())
+    return APR_MEDIA
 
 
 def build_approval_caption(problem, device, imeis, worker_id, surname, username):
@@ -1413,31 +1457,38 @@ async def approval_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
         user.id, surname, user.username,
     )
     photo = context.user_data.get("apr_photo")
+    extra = context.user_data.get("apr_media", [])
+
+    async def _send(thread):
+        kw = {"message_thread_id": thread} if thread else {}
+        if photo and extra:
+            items = [InputMediaPhoto(photo, caption=caption, parse_mode="HTML")]
+            for kind, fid in extra:
+                items.append(InputMediaPhoto(fid) if kind == "photo" else InputMediaVideo(fid))
+            return await context.bot.send_media_group(chat_id=APPROVAL_CHAT_ID, media=items, **kw)
+        if photo:
+            return [await context.bot.send_photo(chat_id=APPROVAL_CHAT_ID, photo=photo, caption=caption, parse_mode="HTML", **kw)]
+        return [await context.bot.send_message(chat_id=APPROVAL_CHAT_ID, text=caption, parse_mode="HTML", **kw)]
+
     try:
         try:
-            sent = await context.bot.send_photo(
-                chat_id=APPROVAL_CHAT_ID, message_thread_id=thread_id, photo=photo,
-                caption=caption, parse_mode="HTML",
-            ) if photo else await context.bot.send_message(
-                chat_id=APPROVAL_CHAT_ID, message_thread_id=thread_id, text=caption, parse_mode="HTML",
-            )
+            sent_list = await _send(thread_id)
         except BadRequest as e:
             if "thread" not in str(e).lower():
                 raise
             logger.warning(f"Thread {thread_id} not found, sending without thread: {e}")
-            sent = await context.bot.send_photo(
-                chat_id=APPROVAL_CHAT_ID, photo=photo, caption=caption, parse_mode="HTML",
-            ) if photo else await context.bot.send_message(
-                chat_id=APPROVAL_CHAT_ID, text=caption, parse_mode="HTML",
-            )
+            sent_list = await _send(None)
     except Exception as e:
         logger.error(f"Approval send error: {e}")
         await update.message.reply_text("⚠️ Не вдалося надіслати запит у групу. Спробуйте ще раз або скажіть тімліду.", reply_markup=get_main_menu(uid))
         return ConversationHandler.END
     approvals = context.bot_data.setdefault("approvals", {})
-    approvals[str(sent.message_id)] = {"worker_id": user.id, "worker_msg_id": update.message.message_id}
-    if len(approvals) > 500:
-        for k in list(approvals)[:len(approvals) - 500]:
+    main_id = sent_list[0].message_id
+    entry = {"worker_id": user.id, "worker_msg_id": update.message.message_id, "main_id": main_id, "caption": caption}
+    for m in sent_list:
+        approvals[str(m.message_id)] = entry
+    if len(approvals) > 800:
+        for k in list(approvals)[:len(approvals) - 800]:
             approvals.pop(k, None)
     context.user_data.clear()
     await update.message.reply_text(
@@ -1454,14 +1505,13 @@ async def handle_approval_reply(update: Update, context: ContextTypes.DEFAULT_TY
     original = message.reply_to_message
     if not original.from_user or not original.from_user.is_bot:
         return
-    caption = original.caption or original.text or ""
-    if "Статус:" not in caption:
-        return
     stored = context.bot_data.get("approvals", {}).get(str(original.message_id), {})
+    caption = original.caption or original.text or ""
+    if not stored and "Статус:" not in caption:
+        return
     worker_id = stored.get("worker_id")
-    entities = original.caption_entities or original.entities or ()
     if not worker_id:
-        for ent in entities:
+        for ent in (original.caption_entities or original.entities or ()):
             if ent.type == "text_link" and ent.url and ent.url.startswith("tg://user?id="):
                 try:
                     worker_id = int(ent.url.split("=", 1)[1])
@@ -1489,12 +1539,17 @@ async def handle_approval_reply(update: Update, context: ContextTypes.DEFAULT_TY
     except Exception as e:
         logger.error(f"Approval reply to worker failed: {e}")
         return
-    if STATUS_PENDING in caption:
+    main_id = stored.get("main_id", original.message_id)
+    cur_caption_html = stored.get("caption") or original.caption_html or original.text_html or ""
+    if STATUS_PENDING in cur_caption_html:
+        new_html = cur_caption_html.replace(STATUS_PENDING, STATUS_DONE)
         try:
-            if original.caption:
-                await original.edit_caption(caption=original.caption_html.replace(STATUS_PENDING, STATUS_DONE), parse_mode="HTML")
+            if stored or original.caption:
+                await context.bot.edit_message_caption(chat_id=message.chat_id, message_id=main_id, caption=new_html, parse_mode="HTML")
             else:
-                await original.edit_text(original.text_html.replace(STATUS_PENDING, STATUS_DONE), parse_mode="HTML")
+                await context.bot.edit_message_text(chat_id=message.chat_id, message_id=main_id, text=new_html, parse_mode="HTML")
+            if stored:
+                stored["caption"] = new_html
         except BadRequest as e:
             logger.warning(f"Approval status edit failed: {e}")
 
@@ -1832,6 +1887,7 @@ def main():
                 MessageHandler(filters.PHOTO | (filters.TEXT & ~filters.COMMAND), approval_photo),
                 CallbackQueryHandler(approval_skip, pattern="^apr_skip$"),
             ],
+            APR_MEDIA: [MessageHandler((filters.PHOTO | filters.VIDEO | filters.TEXT) & ~filters.COMMAND, approval_media)],
             APR_TEXT: [MessageHandler(filters.TEXT & ~filters.COMMAND, approval_text)],
         },
         fallbacks=[CommandHandler("cancel", cancel), CallbackQueryHandler(approval_cancel_cb, pattern="^apr_cancel$")],
