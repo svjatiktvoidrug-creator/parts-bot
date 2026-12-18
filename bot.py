@@ -595,7 +595,7 @@ def build_vision_prompt():
         "На фото задня панель телефона з наклейками сервісу. Знайди ВНИЗУ білу наклейку зі штрихкодом. "
         "На ній зазвичай: 1) назва моделі без слова iPhone, наприклад «15 128 black used» або "
         "«15 Pro 1TB Natural Titanium (eSim) used» або «12 Pro 256 Graphite used»; "
-        "2) під нею номер з 15 цифр - це IMEI; перепиши його РІВНО так, як надруковано, разом з літерою в кінці, якщо вона є (наприклад 353354144270596t); "
+        "2) під нею номер з 15 цифр - це IMEI; перепиши його РІВНО так, як надруковано, разом з усім, що є впритул до цифр: літерою на початку або в кінці (наприклад 353354144270596t або t353354144270596) і крапкою в кінці (наприклад 353780674313218.), якщо вони є; "
         "3) під штрихкодом інший номер, який починається на 3000 - це НЕ IMEI, ігноруй його. "
         "Наклейки з рукописним текстом (ручкою) ігноруй.\n\n"
         "Відповідь суворо в такому форматі, без зайвого тексту:\n"
@@ -655,8 +655,8 @@ async def read_sticker(bot, file_id):
             texts.append(out)
     valid, bad, models = {}, [], []
     for text in texts:
-        for num in re.findall(r"(?<![0-9A-Za-z])[0-9]{15}[A-Za-z]?(?![0-9A-Za-z])", text):
-            if luhn_ok(num[:15]):
+        for num in re.findall(IMEI_TOKEN_RE, text):
+            if luhn_ok(re.sub(r"[^0-9]", "", num)):
                 valid[num] = valid.get(num, 0) + 1
             elif num not in bad:
                 bad.append(num)
@@ -815,13 +815,13 @@ async def imei_manual_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def imei_manual_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    m = re.search(r"(?<![0-9A-Za-z])[0-9]{15}[A-Za-z]?(?![0-9A-Za-z])", update.message.text.replace(" ", ""))
+    m = re.search(IMEI_TOKEN_RE, update.message.text.replace(" ", ""))
     if not m:
-        await update.message.reply_text("⚠️ IMEI має містити 15 цифр (можна з літерою в кінці, як на стікері). Спробуйте ще раз:")
+        await update.message.reply_text("⚠️ IMEI має містити 15 цифр (можна з літерою чи крапкою, як на стікері). Спробуйте ще раз:")
         return IMEI_MANUAL
     digits = m.group(0)
     context.user_data["imeis"] = [digits]
-    warn = "" if luhn_ok(digits[:15]) else "\n⚠️ Контрольна цифра не збігається - перевірте, чи немає помилки."
+    warn = "" if luhn_ok(re.sub(r"[^0-9]", "", digits)) else "\n⚠️ Контрольна цифра не збігається - перевірте, чи немає помилки."
     model_key = context.user_data.get("iphone_model_key")
     if model_key and context.user_data.get("iphone_model"):
         await update.message.reply_text(
@@ -1218,7 +1218,7 @@ def build_approval_prompt():
     return (
         "На фото задня панель телефона з наклейками сервісу. Знайди ВНИЗУ білу наклейку зі штрихкодом. "
         "На ній зазвичай: 1) рядок з назвою пристрою, наприклад «14 Pro Max 512 Gold used» або «15 128 black used»; "
-        "2) під ним номер з 15 цифр - це IMEI; перепиши його РІВНО так, як надруковано, разом з літерою в кінці, якщо вона є; "
+        "2) під ним номер з 15 цифр - це IMEI; перепиши його РІВНО так, як надруковано, разом з усім, що є впритул до цифр: літерою на початку або в кінці (наприклад 353354144270596t або t353354144270596) і крапкою в кінці (наприклад 353780674313218.), якщо вони є; "
         "3) під штрихкодом інший номер, який починається на 3000 - це НЕ IMEI, ігноруй його. "
         "Наклейки з рукописним текстом ігноруй.\n\n"
         "Відповідь суворо в такому форматі, без зайвого тексту:\n"
@@ -1252,8 +1252,8 @@ async def read_approval_sticker(bot, file_id):
         if isinstance(out, Exception):
             logger.error(f"Approval sticker attempt failed: {out}")
             continue
-        for num in re.findall(r"(?<![0-9A-Za-z])[0-9]{15}[A-Za-z]?(?![0-9A-Za-z])", out):
-            if luhn_ok(num[:15]):
+        for num in re.findall(IMEI_TOKEN_RE, out):
+            if luhn_ok(re.sub(r"[^0-9]", "", num)):
                 valid[num] = valid.get(num, 0) + 1
             elif num not in bad:
                 bad.append(num)
@@ -1274,6 +1274,7 @@ APR_BTN_TRADEIN = "🔄 Trade-in"
 APR_BTN_CANCEL = "❌ Скасувати"
 APR_DESC_LIMIT = 600
 NOT_RECOGNIZED = "не розпізнано😞"
+IMEI_TOKEN_RE = r"(?<![0-9A-Za-z])[A-Za-z]?[0-9]{15}[A-Za-z.]?(?![0-9A-Za-z])"
 
 
 def approval_dept_keyboard():
