@@ -30,7 +30,7 @@ APPROVAL_THREADS = {
 STATUS_PENDING = "⏳ Статус: Очікує відповіді"
 STATUS_DONE = "✅ Статус: Опрацьовано"
 APPROVAL_TEXT_LIMIT = 700
-MENU_TEXTS = ("Замовити запчастину", "Історія заміни запчастин", "Очікую запчастин", "Погодження ремонтів", "Очікування запчастин майстрів")
+MENU_TEXTS = ("Замовити запчастину", "Історія заміни запчастин", "Очікую запчастин", "Погодження ремонтів", "Очікування запчастин майстрів", "Мій кабінет", "Кабінет тімліда")
 REGLUE_NAME = "Переклейка"
 # Артикули переклейки по моделях: {"iphone_15": "123456", ...}. Поки порожньо.
 REGLUE_ARTICLES = {
@@ -610,10 +610,10 @@ def build_vision_prompt():
     )
 
 
-async def _vision_call(client, raw_b64, attempt, prompt=None):
+async def _vision_call(client, raw_b64, attempt, prompt=None, max_tokens=300):
     resp = await client.messages.create(
         model=IMEI_MODEL,
-        max_tokens=300,
+        max_tokens=max_tokens,
         messages=[{
             "role": "user",
             "content": [
@@ -705,7 +705,10 @@ def get_main_menu(user_id=None):
         [KeyboardButton("🤝 Погодження ремонтів")],
         [KeyboardButton("🛒 Замовити запчастину")],
         [KeyboardButton("📋 Історія заміни запчастин")],
+        [KeyboardButton("📊 Мій кабінет")],
     ]
+    if user_id and int(user_id) == TEAM_LEAD_ID:
+        buttons.append([KeyboardButton("👑 Кабінет тімліда")])
     return ReplyKeyboardMarkup(buttons, resize_keyboard=True)
 
 
@@ -755,6 +758,7 @@ async def receive_sticker_photo(update: Update, context: ContextTypes.DEFAULT_TY
         return WAITING_STICKER_PHOTO
     file_id = update.message.photo[-1].file_id
     context.user_data["sticker_photo_id"] = file_id
+    context.user_data["sticker_msg_id"] = update.message.message_id
     wait_msg = await update.message.reply_text("⏳ Визначаю модель та IMEI...")
     info = await read_sticker(context.bot, file_id)
     context.user_data["imeis"] = info["imeis"]
@@ -991,6 +995,21 @@ async def free_text_parts(update: Update, context: ContextTypes.DEFAULT_TYPE):
     return CONFIRM_ORDER
 
 
+def remember_msg(context, group_msg_id, worker_msg_id):
+    """Remembers which worker message a group message belongs to (to reply to it later)."""
+    if not worker_msg_id:
+        return
+    store = context.bot_data.setdefault("order_msgs", {})
+    store[str(group_msg_id)] = worker_msg_id
+    if len(store) > 1500:
+        for k in list(store)[:len(store) - 1500]:
+            store.pop(k, None)
+
+
+def worker_msg_for(context, group_msg_id):
+    return context.bot_data.get("order_msgs", {}).get(str(group_msg_id))
+
+
 async def confirm_order(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
     await query.answer()
@@ -1046,7 +1065,7 @@ async def confirm_order(update: Update, context: ContextTypes.DEFAULT_TYPE):
             [InlineKeyboardButton("⏳ Немає на складі", callback_data=f"no_stock_{user_id}")]
         ])
         if len(group_message) <= 1000:
-            await context.bot.send_photo(
+            sent = await context.bot.send_photo(
                 chat_id=GROUP_CHAT_ID,
                 message_thread_id=ORDER_THREAD_ID if ORDER_THREAD_ID else None,
                 photo=data.get("sticker_photo_id"),
@@ -1061,13 +1080,14 @@ async def confirm_order(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 message_thread_id=ORDER_THREAD_ID if ORDER_THREAD_ID else None,
                 photo=data.get("sticker_photo_id"),
             )
-            await context.bot.send_message(
+            sent = await context.bot.send_message(
                 chat_id=GROUP_CHAT_ID,
                 message_thread_id=ORDER_THREAD_ID if ORDER_THREAD_ID else None,
                 text=group_message,
                 parse_mode="HTML",
                 reply_markup=done_keyboard
             )
+        remember_msg(context, sent.message_id, data.get("sticker_msg_id"))
         await query.edit_message_text("Замовлення відправлено!")
     except Exception as e:
         logger.error(f"Error: {e}")
@@ -1087,7 +1107,9 @@ async def order_done(update: Update, context: ContextTypes.DEFAULT_TYPE):
     try:
         await context.bot.send_message(
             chat_id=user_id,
-            text="Ваше замовлення опрацьовано! Менеджер підтвердив виконання."
+            text="Ваше замовлення опрацьовано! Менеджер підтвердив виконання.",
+            reply_to_message_id=worker_msg_for(context, query.message.message_id),
+            allow_sending_without_reply=True,
         )
     except Exception as e:
         logger.error(f"Error notifying user: {e}")
@@ -1111,6 +1133,7 @@ async def history_photo(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return HISTORY_PHOTO
     file_id = update.message.photo[-1].file_id
     context.user_data["history_photo_id"] = file_id
+    context.user_data["history_msg_id"] = update.message.message_id
     wait_msg = await update.message.reply_text("⏳ Зчитую IMEI з фото...")
     info = await read_approval_sticker(context.bot, file_id)
     imeis = info["imeis"] or info["bad_imeis"]
@@ -1147,13 +1170,14 @@ async def history_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
     lines += ["", "Опис від майстра:", esc(check_text)]
     group_message = "\n".join(lines)
     try:
-        await context.bot.send_photo(
+        sent = await context.bot.send_photo(
             chat_id=HISTORY_CHAT_ID,
             message_thread_id=HISTORY_THREAD_ID if HISTORY_THREAD_ID else None,
             photo=data.get("history_photo_id"),
             caption=group_message,
             parse_mode="HTML"
         )
+        remember_msg(context, sent.message_id, data.get("history_msg_id"))
         await update.message.reply_text("✅ Запит відправлено!", reply_markup=get_main_menu(str(update.effective_user.id)))
     except Exception as e:
         logger.error(f"History error: {e}")
@@ -1206,7 +1230,9 @@ async def handle_group_reply(update: Update, context: ContextTypes.DEFAULT_TYPE)
     try:
         await context.bot.send_message(
             chat_id=worker_id,
-            text=f"Відповідь від менеджера ({manager_name}):\n\n{reply_text}"
+            text=f"Відповідь від менеджера ({manager_name}):\n\n{reply_text}",
+            reply_to_message_id=worker_msg_for(context, message.reply_to_message.message_id),
+            allow_sending_without_reply=True,
         )
     except Exception as e:
         logger.error(f"Error sending reply to worker: {e}")
@@ -1465,7 +1491,7 @@ async def _approval_send(update, context, apr):
         await update.message.reply_text("⚠️ Не вдалося надіслати запит у групу. Спробуйте ще раз або скажіть тімліду.", reply_markup=get_main_menu(uid))
         return
     approvals = context.bot_data.setdefault("approvals", {})
-    entry = {"worker_id": user.id, "worker_msg_id": update.message.message_id, "main_id": sent_list[0].message_id, "caption": caption}
+    entry = {"worker_id": user.id, "worker_msg_id": media[0][0], "main_id": sent_list[0].message_id, "caption": caption}
     for m in sent_list:
         approvals[str(m.message_id)] = entry
     if len(approvals) > 800:
@@ -1665,7 +1691,9 @@ async def no_stock(update: Update, context: ContextTypes.DEFAULT_TYPE):
     try:
         await context.bot.send_message(
             chat_id=user_id,
-            text="⏳ Запчастини немає на складі. Ваше замовлення очікує надходження."
+            text="⏳ Запчастини немає на складі. Ваше замовлення очікує надходження.",
+            reply_to_message_id=worker_msg_for(context, query.message.message_id),
+            allow_sending_without_reply=True,
         )
     except Exception as e:
         logger.error(f"Error notifying user about no stock: {e}")
@@ -1794,12 +1822,509 @@ async def cancel(update: Update, context: ContextTypes.DEFAULT_TYPE):
     return ConversationHandler.END
 
 
+# ---------- Особистий кабінет ----------
+import datetime as _dt
+import io
+
+try:
+    from zoneinfo import ZoneInfo
+except Exception:  # pragma: no cover
+    ZoneInfo = None
+
+MONTHS_UA = ["січень", "лютий", "березень", "квітень", "травень", "червень",
+             "липень", "серпень", "вересень", "жовтень", "листопад", "грудень"]
+NUM_RE = re.compile(r"\d{1,3}(?:\s\d{3})*,\d{2}")
+
+
+def cab_now():
+    try:
+        if ZoneInfo:
+            return _dt.datetime.now(ZoneInfo("Europe/Kyiv"))
+    except Exception:
+        pass
+    return _dt.datetime.now(_dt.timezone(_dt.timedelta(hours=2)))
+
+
+def cab_month_key(now=None):
+    return (now or cab_now()).strftime("%Y-%m")
+
+
+def cab_month_title(key=None):
+    key = key or cab_month_key()
+    y, m = key.split("-")
+    return f"{MONTHS_UA[int(m) - 1].capitalize()} {y}"
+
+
+def cab_prev_key(key):
+    y, m = map(int, key.split("-"))
+    return f"{y - 1}-12" if m == 1 else f"{y}-{m - 1:02d}"
+
+
+def cab_month(context, key=None):
+    root = context.bot_data.setdefault("cabinet", {})
+    return root.setdefault(key or cab_month_key(), {"plan": {}, "qty": {}, "gross": {}, "qty_date": "", "gross_date": ""})
+
+
+def fmt_money(x):
+    return f"{round(x):,}".replace(",", " ")
+
+
+def norm_name(s):
+    s = (s or "").lower().replace("’", "'").replace("ʼ", "'").replace("`", "'")
+    return " ".join(re.sub(r"[^\w']+", " ", s).split())
+
+
+def find_uid_by_name(users, name):
+    n = norm_name(name)
+    parts = n.split()
+    swapped = " ".join(reversed(parts)) if len(parts) == 2 else None
+    for uid, full in users.items():
+        nf = norm_name(full)
+        if nf == n or (swapped and nf == swapped):
+            return uid
+    return None
+
+
+def parse_num(token):
+    return float(re.sub(r"\s", "", token).replace(",", "."))
+
+
+def parse_gross_pdf(data):
+    """Returns {name: gross} - the last number of each master's row ('Сума за роботу')."""
+    from pypdf import PdfReader
+    reader = PdfReader(io.BytesIO(data))
+    text = "\n".join((p.extract_text() or "") for p in reader.pages)
+    result = {}
+    for line in text.splitlines():
+        line = " ".join(line.replace("\xa0", " ").split())
+        m = re.match(r"^([^\d]+?)\s+(\d.*)$", line)
+        if not m:
+            continue
+        name = m.group(1).strip()
+        if len(name.split()) < 2 or name.lower().startswith(("разом", "майстер", "кількість", "запчастина", "техніка", "робота")):
+            continue
+        nums = NUM_RE.findall(m.group(2))
+        if not nums:
+            continue
+        result[name] = parse_num(nums[-1]) if len(nums) >= 3 else 0.0
+    return result
+
+
+def build_qty_prompt():
+    return (
+        "На зображенні таблиця. Перший рядок - назва команди із загальною сумою (його ігноруй). "
+        "Далі кожен рядок - прізвище та ім'я працівника і число справа (кількість). "
+        "Поверни КОЖЕН рядок працівника окремо строго у форматі:\nПрізвище Ім'я | число\n"
+        "Без зайвого тексту, без нумерації. Числа читай уважно по цифрах; пробіл усередині числа - роздільник тисяч."
+    )
+
+
+def parse_qty_text(text):
+    rows = {}
+    for line in text.splitlines():
+        m = re.match(r"^\s*(.+?)\s*\|\s*([\d\s]+?)\s*$", line)
+        if m:
+            rows[m.group(1).strip()] = int(re.sub(r"\s", "", m.group(2)))
+    return rows
+
+
+async def read_qty_screenshot(bot, file_id):
+    api_key = os.environ.get("ANTHROPIC_API_KEY")
+    if not api_key or AsyncAnthropic is None:
+        return None
+    try:
+        tg_file = await bot.get_file(file_id)
+        raw_b64 = base64.b64encode(bytes(await tg_file.download_as_bytearray())).decode()
+        client = AsyncAnthropic(api_key=api_key, timeout=60.0)
+        prompt = build_qty_prompt()
+        outs = await asyncio.gather(
+            _vision_call(client, raw_b64, 1, prompt, 1500), _vision_call(client, raw_b64, 2, prompt, 1500),
+            return_exceptions=True,
+        )
+    except Exception as e:
+        logger.error(f"Qty screenshot error: {e}")
+        return None
+    parsed = [parse_qty_text(o) for o in outs if not isinstance(o, Exception)]
+    if not parsed:
+        return None
+    first = parsed[0]
+    second = parsed[1] if len(parsed) > 1 else first
+    rows, conflicts = {}, []
+    for name, val in first.items():
+        other = second.get(name)
+        if other is not None and other != val:
+            conflicts.append(f"{name}: {val} або {other}")
+        else:
+            rows[name] = val
+    return {"rows": rows, "conflicts": conflicts}
+
+
+def cab_percent_bar(fact, plan):
+    if not plan:
+        return ""
+    pct = fact / plan * 100
+    filled = max(0, min(10, round(pct / 10)))
+    return f"{'▓' * filled}{'░' * (10 - filled)} {round(pct)}%"
+
+
+def cab_master_text(context, uid):
+    users = context.bot_data.get("users", {})
+    data = cab_month(context)
+    plan = data["plan"].get(uid, {})
+    qty = data["qty"].get(uid, 0)
+    gross = data["gross"].get(uid, 0)
+    lines = [f"📊 <b>Мій кабінет - {cab_month_title()}</b>", f"👤 {esc(users.get(uid, ''))}", ""]
+    pq, pg = plan.get("qty"), plan.get("gross")
+    lines.append(f"🔧 <b>Кількість:</b> {qty}" + (f" / план {pq}\n{cab_percent_bar(qty, pq)}" if pq else " (план не виставлено)"))
+    lines.append("")
+    lines.append(f"💵 <b>Валовий:</b> ${fmt_money(gross)}" + (f" / план ${fmt_money(pg)}\n{cab_percent_bar(gross, pg)}" if pg else " (план не виставлено)"))
+    upd = []
+    if data.get("qty_date"):
+        upd.append(f"кількість {data['qty_date']}")
+    if data.get("gross_date"):
+        upd.append(f"валовий {data['gross_date']}")
+    if upd:
+        lines += ["", "🕒 Оновлено: " + ", ".join(upd)]
+    return "\n".join(lines)
+
+
+def cab_team_text(context):
+    users = context.bot_data.get("users", {})
+    data = cab_month(context)
+    lines = [f"👥 <b>Команда - {cab_month_title()}</b>", ""]
+    tq = tg = tpq = tpg = 0
+    for i, (uid, name) in enumerate(sorted(users.items(), key=lambda kv: norm_name(kv[1])), 1):
+        plan = data["plan"].get(uid, {})
+        q, g = data["qty"].get(uid, 0), data["gross"].get(uid, 0)
+        pq, pg = plan.get("qty") or 0, plan.get("gross") or 0
+        tq, tg, tpq, tpg = tq + q, tg + g, tpq + pq, tpg + pg
+        qs = f"{q}/{pq}" if pq else f"{q}"
+        gs = f"${fmt_money(g)}/{fmt_money(pg)}" if pg else f"${fmt_money(g)}"
+        pct = f" ({round(g / pg * 100)}%)" if pg else ""
+        lines.append(f"{i}. {esc(name)} - 🔧 {qs} · 💵 {gs}{pct}")
+    if not users:
+        lines.append("Зареєстрованих майстрів поки немає.")
+    else:
+        lines += ["", f"<b>Разом:</b> 🔧 {tq}" + (f"/{tpq}" if tpq else "") + f" · 💵 ${fmt_money(tg)}" + (f"/{fmt_money(tpg)}" if tpg else "")]
+    return "\n".join(lines)
+
+
+def cab_home_keyboard():
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton("👥 Команда", callback_data="cab_team")],
+        [InlineKeyboardButton("🎯 Виставити план", callback_data="cab_plan")],
+        [InlineKeyboardButton("📸 Кількість зі скріна", callback_data="cab_up_qty")],
+        [InlineKeyboardButton("📄 Валовий з PDF", callback_data="cab_up_gross")],
+        [InlineKeyboardButton("🧑‍🔧 Майстри (ПІБ / видалення)", callback_data="cab_masters")],
+    ])
+
+
+def cab_back_keyboard():
+    return InlineKeyboardMarkup([[InlineKeyboardButton("⬅️ Назад", callback_data="cab_home")]])
+
+
+def cab_title():
+    return f"👑 <b>Кабінет тімліда - {cab_month_title()}</b>"
+
+
+async def my_cabinet(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    uid = str(update.effective_user.id)
+    if uid not in context.bot_data.get("users", {}):
+        await update.message.reply_text("⚠️ Спочатку введіть /start")
+        return
+    await update.message.reply_text(cab_master_text(context, uid), parse_mode="HTML")
+
+
+async def admin_cabinet(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if update.effective_user.id != TEAM_LEAD_ID:
+        return
+    context.user_data.pop("cab", None)
+    await update.message.reply_text(cab_title(), parse_mode="HTML", reply_markup=cab_home_keyboard())
+
+
+def parse_qty_gross(text):
+    parts = re.split(r"[/;|]", text)
+    if len(parts) != 2:
+        return None
+
+    def one(p):
+        p = p.strip().replace("$", "")
+        if p in ("", "-", "—"):
+            return None
+        digits = re.sub(r"\s", "", p).replace(",", ".")
+        return float(digits)
+    try:
+        q, g = one(parts[0]), one(parts[1])
+    except ValueError:
+        return None
+    if q is None and g is None:
+        return None
+    return (int(q) if q is not None else None, g)
+
+
+def set_plan(context, uid, q, g):
+    plan = cab_month(context)["plan"].setdefault(uid, {})
+    if q is not None:
+        plan["qty"] = q
+    if g is not None:
+        plan["gross"] = g
+
+
+async def _safe_edit(query, text, keyboard=None):
+    try:
+        await query.edit_message_text(text, parse_mode="HTML", reply_markup=keyboard)
+    except BadRequest as e:
+        if "not modified" not in str(e).lower():
+            raise
+
+
+def cab_masters_keyboard(context):
+    users = context.bot_data.get("users", {})
+    rows = [[InlineKeyboardButton(name, callback_data=f"cab_mm_{uid}")] for uid, name in sorted(users.items(), key=lambda kv: norm_name(kv[1]))]
+    rows.append([InlineKeyboardButton("⬅️ Назад", callback_data="cab_home")])
+    return InlineKeyboardMarkup(rows)
+
+
+async def cab_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    if query.from_user.id != TEAM_LEAD_ID:
+        await query.answer("Лише для тімліда", show_alert=True)
+        return
+    await query.answer()
+    d = query.data
+    users = context.bot_data.get("users", {})
+
+    if d == "cab_home":
+        context.user_data.pop("cab", None)
+        await _safe_edit(query, cab_title(), cab_home_keyboard())
+    elif d == "cab_team":
+        text = cab_team_text(context)
+        await _safe_edit(query, text[:4000], cab_back_keyboard())
+    elif d == "cab_plan":
+        kb = InlineKeyboardMarkup([
+            [InlineKeyboardButton("👥 Усім однаково", callback_data="cab_plan_all")],
+            [InlineKeyboardButton("📝 Списком (всі майстри)", callback_data="cab_plan_bulk")],
+            [InlineKeyboardButton("👤 Одному майстру", callback_data="cab_plan_one")],
+            [InlineKeyboardButton("📋 Скопіювати з минулого місяця", callback_data="cab_plan_copy")],
+            [InlineKeyboardButton("⬅️ Назад", callback_data="cab_home")],
+        ])
+        await _safe_edit(query, f"🎯 <b>План на {cab_month_title()}</b>\n\nЯк виставити?", kb)
+    elif d == "cab_plan_all":
+        context.user_data["cab"] = {"stage": "plan_all"}
+        await _safe_edit(query, "Надішліть план для всіх майстрів у форматі:\n<code>кількість / валовий</code>\nНаприклад: <code>80 / 1500</code>\n(щоб змінити лише одне, поставте «-», наприклад <code>- / 1500</code>)", cab_back_keyboard())
+    elif d == "cab_plan_bulk":
+        context.user_data["cab"] = {"stage": "plan_bulk"}
+        await _safe_edit(query, "Надішліть план списком, кожен майстер з нового рядка:\n<code>Прізвище Ім'я: кількість / валовий</code>\n\nНаприклад:\n<code>Андросюк Антон: 80 / 1500\nБеч Дмитро: 90 / 1800</code>", cab_back_keyboard())
+    elif d == "cab_plan_one":
+        rows = [[InlineKeyboardButton(n, callback_data=f"cab_po_{u}")] for u, n in sorted(users.items(), key=lambda kv: norm_name(kv[1]))]
+        rows.append([InlineKeyboardButton("⬅️ Назад", callback_data="cab_plan")])
+        await _safe_edit(query, "Оберіть майстра:", InlineKeyboardMarkup(rows))
+    elif d.startswith("cab_po_"):
+        uid = d[len("cab_po_"):]
+        context.user_data["cab"] = {"stage": "plan_one", "uid": uid}
+        await _safe_edit(query, f"План для <b>{esc(users.get(uid, ''))}</b>.\nФормат: <code>кількість / валовий</code>, наприклад <code>80 / 1500</code>", cab_back_keyboard())
+    elif d == "cab_plan_copy":
+        prev = cab_month(context, cab_prev_key(cab_month_key()))["plan"]
+        cur = cab_month(context)["plan"]
+        n = 0
+        for uid, pl in prev.items():
+            if uid in users:
+                cur[uid] = dict(pl)
+                n += 1
+        await _safe_edit(query, f"✅ Скопійовано плани для {n} майстрів з минулого місяця.", cab_back_keyboard())
+    elif d in ("cab_up_qty", "cab_up_gross"):
+        kind = "qty" if d == "cab_up_qty" else "gross"
+        context.user_data["cab"] = {"stage": f"upload_{kind}"}
+        what = "📸 Надішліть скріншот таблиці з кількістю (рядки «Прізвище Ім'я - число»)." if kind == "qty" else "📄 Надішліть PDF-файл з валовим (стовпець «Сума за роботу, $»)."
+        await _safe_edit(query, what, cab_back_keyboard())
+    elif d == "cab_unm":
+        pend = context.user_data.get("cab", {}).get("pending")
+        if pend:
+            names = ", ".join(pend["unmatched"]) or "-"
+            await context.bot.send_message(chat_id=query.message.chat_id, text=f"Не знайдені серед зареєстрованих ({len(pend['unmatched'])}):\n{names[:3800]}")
+    elif d == "cab_ok":
+        cab = context.user_data.get("cab", {})
+        pend = cab.get("pending")
+        if not pend:
+            await _safe_edit(query, "Нічого підтверджувати.", cab_back_keyboard())
+            return
+        data = cab_month(context)
+        data[pend["kind"]].update(pend["rows"])
+        data[f"{pend['kind']}_date"] = cab_now().strftime("%d.%m %H:%M")
+        context.user_data.pop("cab", None)
+        await _safe_edit(query, f"✅ Записано: {len(pend['rows'])} майстрів.", cab_back_keyboard())
+    elif d == "cab_masters":
+        await _safe_edit(query, "🧑‍🔧 Оберіть майстра:", cab_masters_keyboard(context))
+    elif d.startswith("cab_mm_"):
+        uid = d[len("cab_mm_"):]
+        kb = InlineKeyboardMarkup([
+            [InlineKeyboardButton("✏️ Змінити ПІБ", callback_data=f"cab_ren_{uid}")],
+            [InlineKeyboardButton("🗑 Видалити майстра", callback_data=f"cab_del_{uid}")],
+            [InlineKeyboardButton("⬅️ Назад", callback_data="cab_masters")],
+        ])
+        await _safe_edit(query, f"👤 <b>{esc(users.get(uid, '?'))}</b>\nTelegram ID: <code>{uid}</code>", kb)
+    elif d.startswith("cab_ren_"):
+        uid = d[len("cab_ren_"):]
+        context.user_data["cab"] = {"stage": "rename", "uid": uid}
+        await _safe_edit(query, f"Надішліть нове ПІБ для <b>{esc(users.get(uid, ''))}</b> у форматі «Прізвище Ім'я» (так, як у звітах):", cab_back_keyboard())
+    elif d.startswith("cab_del_"):
+        uid = d[len("cab_del_"):]
+        kb = InlineKeyboardMarkup([
+            [InlineKeyboardButton("🗑 Так, видалити", callback_data=f"cab_delok_{uid}")],
+            [InlineKeyboardButton("⬅️ Ні", callback_data=f"cab_mm_{uid}")],
+        ])
+        await _safe_edit(query, f"Видалити <b>{esc(users.get(uid, '?'))}</b>? Його плани та результати теж зникнуть. Щоб користуватись ботом, йому доведеться знову ввести /start.", kb)
+    elif d.startswith("cab_delok_"):
+        uid = d[len("cab_delok_"):]
+        name = users.pop(uid, None)
+        for month in context.bot_data.get("cabinet", {}).values():
+            for part in ("plan", "qty", "gross"):
+                month[part].pop(uid, None)
+        await _safe_edit(query, f"🗑 Видалено: {esc(name or uid)}", InlineKeyboardMarkup([[InlineKeyboardButton("⬅️ До списку", callback_data="cab_masters")]]))
+
+
+def _cab_preview_text(kind, rows, users, unmatched, conflicts):
+    title = "кількість" if kind == "qty" else "валовий ($)"
+    lines = [f"📋 <b>Перевірте ({title}):</b>", ""]
+    for uid, val in sorted(rows.items(), key=lambda kv: norm_name(users.get(kv[0], ""))):
+        shown = val if kind == "qty" else fmt_money(val)
+        lines.append(f"✅ {esc(users.get(uid, uid))} - {shown}")
+    if not rows:
+        lines.append("Жодного майстра не розпізнано.")
+    if conflicts:
+        lines += ["", "⚠️ Прочитано неоднозначно (пропущу, надішліть скрін ще раз):"] + [esc(c) for c in conflicts]
+    if unmatched:
+        lines += ["", f"ℹ️ Не знайдено серед зареєстрованих: {len(unmatched)} (пропущу)"]
+    return "\n".join(lines)[:4000]
+
+
+async def _cab_show_preview(msg, context, kind, found, unmatched, conflicts):
+    users = context.bot_data.get("users", {})
+    context.user_data["cab"] = {"stage": "preview", "pending": {"kind": kind, "rows": found, "unmatched": unmatched}}
+    buttons = []
+    if found:
+        buttons.append([InlineKeyboardButton("✅ Підтвердити", callback_data="cab_ok")])
+    if unmatched:
+        buttons.append([InlineKeyboardButton(f"👀 Не знайдені ({len(unmatched)})", callback_data="cab_unm")])
+    buttons.append([InlineKeyboardButton("❌ Скасувати", callback_data="cab_home")])
+    await msg.reply_text(_cab_preview_text(kind, found, users, unmatched, conflicts), parse_mode="HTML", reply_markup=InlineKeyboardMarkup(buttons))
+
+
+def _cab_match(context, rows):
+    users = context.bot_data.get("users", {})
+    found, unmatched = {}, []
+    for name, val in rows.items():
+        uid = find_uid_by_name(users, name)
+        if uid:
+            found[uid] = val
+        else:
+            unmatched.append(name)
+    return found, unmatched
+
+
+async def cabinet_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Text/photo/file input for the team lead's cabinet (group -2)."""
+    msg = update.message
+    if not msg or not update.effective_user or update.effective_user.id != TEAM_LEAD_ID:
+        return
+    cab = context.user_data.get("cab")
+    if not cab:
+        return
+    text = (msg.text or "").strip()
+    if text and (text.startswith("/") or any(t in text for t in MENU_TEXTS)):
+        context.user_data.pop("cab", None)
+        return
+    stage = cab.get("stage")
+    users = context.bot_data.get("users", {})
+
+    if stage in ("plan_all", "plan_one"):
+        parsed = parse_qty_gross(text) if text else None
+        if not parsed:
+            await msg.reply_text("⚠️ Формат: кількість / валовий, наприклад 80 / 1500", reply_markup=cab_back_keyboard())
+            raise ApplicationHandlerStop
+        q, g = parsed
+        targets = list(users) if stage == "plan_all" else [cab["uid"]]
+        for uid in targets:
+            set_plan(context, uid, q, g)
+        context.user_data.pop("cab", None)
+        await msg.reply_text(f"✅ План виставлено для {len(targets)} майстр(ів).", reply_markup=cab_back_keyboard())
+        raise ApplicationHandlerStop
+
+    if stage == "plan_bulk":
+        done, bad = 0, []
+        for line in text.splitlines():
+            if not line.strip():
+                continue
+            name, sep, rest = line.partition(":")
+            parsed = parse_qty_gross(rest) if sep else None
+            uid = find_uid_by_name(users, name) if parsed else None
+            if uid:
+                set_plan(context, uid, *parsed)
+                done += 1
+            else:
+                bad.append(line.strip())
+        context.user_data.pop("cab", None)
+        out = f"✅ План виставлено: {done}."
+        if bad:
+            out += "\n\n⚠️ Не вдалось розібрати/знайти:\n" + "\n".join(bad)[:3000]
+        await msg.reply_text(out, reply_markup=cab_back_keyboard())
+        raise ApplicationHandlerStop
+
+    if stage == "rename":
+        new = " ".join(text.split())
+        if len(new.split()) < 2:
+            await msg.reply_text("⚠️ Введіть «Прізвище Ім'я» (два слова).", reply_markup=cab_back_keyboard())
+            raise ApplicationHandlerStop
+        users[cab["uid"]] = new
+        context.user_data.pop("cab", None)
+        await msg.reply_text(f"✅ Збережено: {new}", reply_markup=cab_back_keyboard())
+        raise ApplicationHandlerStop
+
+    if stage == "upload_qty":
+        if not msg.photo:
+            await msg.reply_text("⚠️ Надішліть скріншот (фото).", reply_markup=cab_back_keyboard())
+            raise ApplicationHandlerStop
+        wait = await msg.reply_text("⏳ Читаю скрін...")
+        res = await read_qty_screenshot(context.bot, msg.photo[-1].file_id)
+        try:
+            await wait.delete()
+        except Exception:
+            pass
+        if not res or (not res["rows"] and not res["conflicts"]):
+            await msg.reply_text("⚠️ Не вдалося прочитати скрін. Спробуйте ще раз (чітко, без обрізання).", reply_markup=cab_back_keyboard())
+            raise ApplicationHandlerStop
+        found, unmatched = _cab_match(context, res["rows"])
+        await _cab_show_preview(msg, context, "qty", found, unmatched, res["conflicts"])
+        raise ApplicationHandlerStop
+
+    if stage == "upload_gross":
+        doc = msg.document
+        if not doc:
+            await msg.reply_text("⚠️ Надішліть PDF-файл.", reply_markup=cab_back_keyboard())
+            raise ApplicationHandlerStop
+        try:
+            tg_file = await context.bot.get_file(doc.file_id)
+            rows = parse_gross_pdf(bytes(await tg_file.download_as_bytearray()))
+        except Exception as e:
+            logger.error(f"PDF parse error: {e}")
+            rows = {}
+        if not rows:
+            await msg.reply_text("⚠️ Не вдалося прочитати PDF. Перевірте, що це звіт з таблицею майстрів.", reply_markup=cab_back_keyboard())
+            raise ApplicationHandlerStop
+        found, unmatched = _cab_match(context, rows)
+        await _cab_show_preview(msg, context, "gross", found, unmatched, [])
+        raise ApplicationHandlerStop
+
+    if stage == "preview":
+        raise ApplicationHandlerStop
+
+
 def main():
     data_dir = "/data" if os.path.isdir("/data") and os.access("/data", os.W_OK) else os.path.dirname(os.path.abspath(__file__))
     persistence = PicklePersistence(
         filepath=os.path.join(data_dir, "bot_data.pickle"),
         store_data=PersistenceInput(bot_data=True, user_data=False, chat_data=False, callback_data=False),
-        update_interval=30,
+        update_interval=5,
     )
     logger.info(f"Persistence file: {os.path.join(data_dir, 'bot_data.pickle')}")
     app = ApplicationBuilder().token(BOT_TOKEN).persistence(persistence).job_queue(None).build()
@@ -1864,6 +2389,10 @@ def main():
     app.add_handler(MessageHandler(filters.Chat(APPROVAL_CHAT_ID) & filters.REPLY, handle_approval_reply))
     app.add_handler(reg_conv)
     app.add_handler(MessageHandler(filters.ChatType.PRIVATE & (filters.TEXT | filters.PHOTO | filters.VIDEO), approval_router), group=-1)
+    app.add_handler(MessageHandler(filters.ChatType.PRIVATE & (filters.TEXT | filters.PHOTO | filters.Document.ALL), cabinet_router), group=-2)
+    app.add_handler(CallbackQueryHandler(cab_callback, pattern="^cab_"))
+    app.add_handler(MessageHandler(filters.TEXT & filters.Regex("Мій кабінет"), my_cabinet))
+    app.add_handler(MessageHandler(filters.TEXT & filters.Regex("Кабінет тімліда"), admin_cabinet))
     app.add_handler(order_conv)
     app.add_handler(history_conv)
     app.add_handler(CallbackQueryHandler(order_done, pattern="^order_done_"))
