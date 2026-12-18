@@ -1963,8 +1963,8 @@ def cab_percent_bar(fact, plan):
     if not plan:
         return ""
     pct = fact / plan * 100
-    filled = max(0, min(10, round(pct / 10)))
-    return f"{'▓' * filled}{'░' * (10 - filled)} {round(pct)}%"
+    filled = max(0, min(12, round(pct / 100 * 12)))
+    return f"{'▓' * filled}{'░' * (12 - filled)} {round(pct)}%"
 
 
 def cab_master_text(context, uid):
@@ -1975,9 +1975,15 @@ def cab_master_text(context, uid):
     gross = data["gross"].get(uid, 0)
     lines = [f"📊 <b>Мій кабінет - {cab_month_title()}</b>", f"👤 {esc(users.get(uid, ''))}", ""]
     pq, pg = plan.get("qty"), plan.get("gross")
-    lines.append(f"🔧 <b>Кількість:</b> {qty}" + (f" / план {pq}\n{cab_percent_bar(qty, pq)}" if pq else " (план не виставлено)"))
+    if pq:
+        lines += ["🔧 <b>Кількість</b>", f"План: {qty:,}/{pq:,}", cab_percent_bar(qty, pq)]
+    else:
+        lines += ["🔧 <b>Кількість</b>", f"Зараз: {qty:,} (план не виставлено)"]
     lines.append("")
-    lines.append(f"💵 <b>Валовий:</b> ${fmt_money(gross)}" + (f" / план ${fmt_money(pg)}\n{cab_percent_bar(gross, pg)}" if pg else " (план не виставлено)"))
+    if pg:
+        lines += ["💵 <b>Валовий</b>", f"План: ${round(gross):,}/{round(pg):,}", cab_percent_bar(gross, pg)]
+    else:
+        lines += ["💵 <b>Валовий</b>", f"Зараз: ${round(gross):,} (план не виставлено)"]
     upd = []
     if data.get("qty_date"):
         upd.append(f"кількість {data['qty_date']}")
@@ -1988,9 +1994,11 @@ def cab_master_text(context, uid):
     return "\n".join(lines)
 
 
-def cab_team_text(context):
+def cab_team_text(context, mode=None):
     users = context.bot_data.get("users", {})
     data = cab_month(context)
+    if mode in ("qty", "gross"):
+        return cab_team_ranking(context, mode)
     lines = [f"👥 <b>Команда - {cab_month_title()}</b>", ""]
     tq = tg = tpq = tpg = 0
     for i, (uid, name) in enumerate(sorted(users.items(), key=lambda kv: norm_name(kv[1])), 1):
@@ -2007,6 +2015,62 @@ def cab_team_text(context):
     else:
         lines += ["", f"<b>Разом:</b> 🔧 {tq}" + (f"/{tpq}" if tpq else "") + f" · 💵 ${fmt_money(tg)}" + (f"/{fmt_money(tpg)}" if tpg else "")]
     return "\n".join(lines)
+
+
+def cab_team_ranking(context, mode):
+    users = context.bot_data.get("users", {})
+    data = cab_month(context)
+    is_qty = mode == "qty"
+    icon, title = ("🔧", "Кількість") if is_qty else ("💵", "Валовий")
+    rows = []
+    for uid, name in users.items():
+        fact = data["qty" if is_qty else "gross"].get(uid, 0)
+        plan = data["plan"].get(uid, {}).get("qty" if is_qty else "gross") or 0
+        rows.append((fact, plan, name))
+    rows.sort(key=lambda r: (-r[0], norm_name(r[2])))
+    lines = [f"{icon} <b>{title} - {cab_month_title()}</b>", ""]
+    tf = tp = tfp = 0
+    for i, (fact, plan, name) in enumerate(rows, 1):
+        tf, tp = tf + fact, tp + plan
+        if plan:
+            tfp += fact
+        f_s = str(fact) if is_qty else f"${fmt_money(fact)}"
+        p_s = (str(plan) if is_qty else fmt_money(plan)) if plan else ""
+        head = f"{i}. {esc(name)} - {f_s}" + (f"/{p_s}" if plan else "")
+        lines.append(head)
+        if plan:
+            lines.append(cab_percent_bar(fact, plan))
+    if not rows:
+        lines.append("Зареєстрованих майстрів поки немає.")
+    else:
+        tf_s = str(tf) if is_qty else f"${fmt_money(tf)}"
+        tp_s = (str(tp) if is_qty else fmt_money(tp)) if tp else ""
+        lines += ["", f"<b>Разом:</b> {tf_s}" + (f"/{tp_s}" if tp else "") + (f" ({round(tfp / tp * 100)}% по тих, у кого є план)" if tp else "")]
+    return "\n".join(lines)
+
+
+def cab_team_keyboard(mode=None):
+    rows = []
+    if mode != "qty":
+        rows.append([InlineKeyboardButton("🔧 По кількості", callback_data="cab_team_qty")])
+    if mode != "gross":
+        rows.append([InlineKeyboardButton("💵 По валовому", callback_data="cab_team_gross")])
+    if mode:
+        rows.append([InlineKeyboardButton("👥 Загальна статистика", callback_data="cab_team")])
+    rows.append([InlineKeyboardButton("⬅️ Назад", callback_data="cab_home")])
+    return InlineKeyboardMarkup(rows)
+
+
+def split_chunks(text, limit=3800):
+    chunks, cur = [], ""
+    for line in text.split("\n"):
+        if len(cur) + len(line) + 1 > limit and cur:
+            chunks.append(cur)
+            cur = ""
+        cur += line + "\n"
+    if cur.strip():
+        chunks.append(cur.rstrip("\n"))
+    return chunks or [""]
 
 
 def cab_home_keyboard():
@@ -2097,9 +2161,17 @@ async def cab_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if d == "cab_home":
         context.user_data.pop("cab", None)
         await _safe_edit(query, cab_title(), cab_home_keyboard())
-    elif d == "cab_team":
-        text = cab_team_text(context)
-        await _safe_edit(query, text[:4000], cab_back_keyboard())
+    elif d in ("cab_team", "cab_team_qty", "cab_team_gross"):
+        mode = {"cab_team": None, "cab_team_qty": "qty", "cab_team_gross": "gross"}[d]
+        chunks = split_chunks(cab_team_text(context, mode))
+        if len(chunks) == 1:
+            await _safe_edit(query, chunks[0], cab_team_keyboard(mode))
+        else:
+            await _safe_edit(query, chunks[0])
+            for i, ch in enumerate(chunks[1:], 1):
+                last = i == len(chunks) - 1
+                await context.bot.send_message(chat_id=query.message.chat_id, text=ch, parse_mode="HTML",
+                                               reply_markup=cab_team_keyboard(mode) if last else None)
     elif d == "cab_plan":
         kb = InlineKeyboardMarkup([
             [InlineKeyboardButton("👥 Усім однаково", callback_data="cab_plan_all")],
