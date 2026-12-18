@@ -1,5 +1,8 @@
+import base64
+import html
 import logging
 import os
+import re
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup, ReplyKeyboardMarkup, KeyboardButton
 from telegram.ext import (
     ApplicationBuilder, CommandHandler, MessageHandler, CallbackQueryHandler,
@@ -15,6 +18,37 @@ HISTORY_CHAT_ID = os.environ["HISTORY_CHAT_ID"]
 HISTORY_THREAD_ID = int(os.environ.get("HISTORY_THREAD_ID", 0))
 ORDER_THREAD_ID = int(os.environ.get("ORDER_THREAD_ID", 0))
 TEAM_LEAD_ID = 306561318
+IMEI_MODEL = os.environ.get("IMEI_MODEL", "claude-sonnet-5-5")
+REGLUE_NAME = "Переклейка"
+# Артикули переклейки по моделях: {"iphone_15": "123456", ...}. Поки порожньо.
+REGLUE_ARTICLES = {
+    "iphone_11": "784256", "iphone_11_pro": "784257", "iphone_11_pro_max": "784258",
+    "iphone_12_mini": "798239", "iphone_12": "791261", "iphone_12_pro": "791261", "iphone_12_pro_max": "793952",
+    "iphone_13_mini": "803175", "iphone_13": "801685", "iphone_13_pro": "801685", "iphone_13_pro_max": "794797",
+    "iphone_14": "803173", "iphone_14_plus": "816170", "iphone_14_pro": "805824", "iphone_14_pro_max": "803803",
+    "iphone_15": "825150", "iphone_15_plus": "827934", "iphone_15_pro": "825094", "iphone_15_pro_max": "825151",
+    "iphone_16": "836490", "iphone_16_plus": "836491", "iphone_16_pro": "836492", "iphone_16_pro_max": "836493",
+    "iphone_17": "860295", "iphone_17_air": "860296", "iphone_17_pro": "860297", "iphone_17_pro_max": "860298",
+}
+
+# Тагон, який автоматично додається до "Акумулятор банка" (артикули Luban і JCID)
+_TAGON_15 = {"luban": "841440", "jcid": "819445"}
+_TAGON_15_PRO = {"luban": "887402", "jcid": "819446"}
+TAGON = {
+    "iphone_15": _TAGON_15, "iphone_15_plus": _TAGON_15,
+    "iphone_15_pro": _TAGON_15_PRO, "iphone_15_pro_max": _TAGON_15_PRO,
+}
+
+
+def tagon_for(model_key, name):
+    if name.startswith("Акумулятор банка"):
+        return TAGON.get(model_key)
+    return None
+
+try:
+    from anthropic import AsyncAnthropic
+except ImportError:
+    AsyncAnthropic = None
 
 (REGISTER_LAST_NAME, REGISTER_FIRST_NAME, WAITING_STICKER_PHOTO, CHOOSE_CATEGORY,
  CHOOSE_IPHONE_MODEL, CHOOSE_IPHONE_PARTS, FREE_TEXT_PARTS, CONFIRM_ORDER,
@@ -23,6 +57,7 @@ TEAM_LEAD_ID = 306561318
 (HISTORY_PHOTO, HISTORY_TEXT) = range(10, 12)
 WAITING_PARTS_MENU = 15
 (UNBIND_PHOTO, UNBIND_PART_REMOVE, UNBIND_PART_ADD) = range(12, 15)
+(IMEI_MANUAL,) = range(15, 16)
 
 IPHONE_MODELS_ROWS = [
     [("iphone_xr", "iPhone XR"), ("iphone_x", "iPhone X"), ("iphone_xs", "iPhone XS")],
@@ -424,17 +459,186 @@ def build_models_keyboard():
     return InlineKeyboardMarkup(keyboard)
 
 
-def build_parts_keyboard(model_key, selected):
+def priority_part_ids(model_key):
+    """Ids of the most ordered parts: screen, battery cell, reglue (pp), battery with pairing."""
     parts = IPHONE_PARTS.get(model_key, [])
+    ids = []
+    for i, (name, art) in enumerate(parts):
+        if name.startswith("Екран"):
+            ids.append(f"p{i}")
+    for i, (name, art) in enumerate(parts):
+        if name.startswith("Акумулятор банка"):
+            ids.append(f"p{i}")
+    ids.append("pp")
+    for i, (name, art) in enumerate(parts):
+        if name.startswith("Акумулятор з привязкою"):
+            ids.append(f"p{i}")
+    return ids
+
+
+def part_by_id(model_key, part_id):
+    """Returns (name, article or None) for a part id, or None."""
+    if part_id == "pp":
+        return (REGLUE_NAME, REGLUE_ARTICLES.get(model_key))
+    parts = IPHONE_PARTS.get(model_key, [])
+    if part_id[1:].isdigit() and int(part_id[1:]) < len(parts):
+        return parts[int(part_id[1:])]
+    return None
+
+
+def build_parts_keyboard(model_key, selected, show_all=False):
+    prio = priority_part_ids(model_key)
+    if show_all:
+        rest = [f"p{i}" for i in range(len(IPHONE_PARTS.get(model_key, []))) if f"p{i}" not in prio]
+        ids = prio + rest
+    else:
+        ids = prio
     keyboard = []
-    for i, (part_name, art) in enumerate(parts):
-        part_id = f"p{i}"
+    for part_id in ids:
+        part = part_by_id(model_key, part_id)
+        if not part:
+            continue
+        name, art = part
         mark = "✅ " if part_id in selected else ""
-        keyboard.append([InlineKeyboardButton(f"{mark}{part_name} (Арт. {art})", callback_data=f"toggle_{part_id}")])
+        label = f"{mark}{name} (Арт. {art})" if (art and part_id != "pp") else f"{mark}{name}"
+        keyboard.append([InlineKeyboardButton(label, callback_data=f"toggle_{part_id}")])
+    if show_all:
+        keyboard.append([InlineKeyboardButton("⬆️ Тільки основні", callback_data="show_main")])
+    else:
+        keyboard.append([InlineKeyboardButton("📂 Інші запчастини", callback_data="show_all")])
     keyboard.append([InlineKeyboardButton("📝 Інше", callback_data="other_part")])
+    keyboard.append([InlineKeyboardButton("✏️ Ввести IMEI вручну", callback_data="imei_manual")])
     keyboard.append([InlineKeyboardButton("⬅️ Назад до вибору моделі", callback_data="back_to_models")])
     keyboard.append([InlineKeyboardButton("✔️ Підтвердити замовлення", callback_data="confirm_parts")])
     return InlineKeyboardMarkup(keyboard)
+
+
+def parts_screen_text(data):
+    imeis = data.get("imeis", [])
+    imei_line = ("📱 Імей телефону: " + ", ".join(imeis) + "\n") if imeis else ""
+    return f"📱 Модель: {data.get('iphone_model', '')}\n{imei_line}\nОберіть запчастини (можна декілька):"
+
+
+def selected_items(data):
+    model_key = data.get("iphone_model_key", "")
+    items = []
+    for pid in data.get("selected_parts", []):
+        part = part_by_id(model_key, pid)
+        if part:
+            items.append(part)
+    return items
+
+
+def item_to_text(item, model_key=None):
+    name, art = item
+    if name == REGLUE_NAME:
+        return name
+    text = f"{name} (Арт. {art})" if art else name
+    if model_key and tagon_for(model_key, name):
+        text += " + тагон"
+    return text
+
+
+def short_type(name):
+    if name.startswith("Екран"):
+        return "LCD"
+    if name.startswith("Акумулятор банка"):
+        return "АКБ банка"
+    if name.startswith("Акумулятор з привязкою"):
+        return "АКБ привязка"
+    if name == REGLUE_NAME:
+        return "Переклейка"
+    return None
+
+
+def esc(text):
+    return html.escape(str(text), quote=False)
+
+
+def luhn_ok(number):
+    if not number.isdigit() or len(number) != 15:
+        return False
+    total = 0
+    for i, ch in enumerate(reversed(number)):
+        d = int(ch)
+        if i % 2 == 1:
+            d *= 2
+            if d > 9:
+                d -= 9
+        total += d
+    return total % 10 == 0
+
+
+def build_vision_prompt():
+    models = "\n".join(f"{k} = {v}" for k, v in IPHONE_MODELS_DICT.items() if k != "iphone_custom")
+    return (
+        "На фото стікер або коробка телефона. Знайди: 1) IMEI (15 цифр; підписи IMEI, IMEI 1, IMEI 2 "
+        "або цифри під штрихкодом); 2) модель iPhone. "
+        "Відповідь суворо в такому форматі, без зайвого тексту:\n"
+        "IMEI: <15 цифр> (кожен IMEI з нового рядка; якщо не видно - не пиши рядок)\n"
+        "MODEL: <ключ зі списку нижче або UNKNOWN>\n\n"
+        "Модель визначай за написом на стікері (назва моделі, об'єм, номер моделі Axxxx). "
+        "Не вгадуй: якщо це не iPhone або модель не видно впевнено - пиши MODEL: UNKNOWN. "
+        "Погано видимі цифри IMEI не вгадуй. Серійний номер не потрібен.\n\n"
+        "Ключі моделей:\n" + models
+    )
+
+
+async def read_sticker(bot, file_id):
+    """Reads IMEI(s) and iPhone model key from a sticker photo.
+    Returns {"imeis": [...valid IMEIs...], "model_key": key or None}."""
+    result = {"imeis": [], "model_key": None}
+    api_key = os.environ.get("ANTHROPIC_API_KEY")
+    if not api_key or AsyncAnthropic is None:
+        logger.warning("ANTHROPIC_API_KEY is not set or anthropic is not installed")
+        return result
+    try:
+        tg_file = await bot.get_file(file_id)
+        raw = bytes(await tg_file.download_as_bytearray())
+        client = AsyncAnthropic(api_key=api_key, timeout=40.0)
+        resp = await client.messages.create(
+            model=IMEI_MODEL,
+            max_tokens=300,
+            messages=[{
+                "role": "user",
+                "content": [
+                    {"type": "image", "source": {
+                        "type": "base64", "media_type": "image/jpeg",
+                        "data": base64.b64encode(raw).decode(),
+                    }},
+                    {"type": "text", "text": build_vision_prompt()},
+                ],
+            }],
+        )
+        text = "".join(b.text for b in resp.content if getattr(b, "type", "") == "text")
+    except Exception as e:
+        logger.error(f"Sticker read error: {e}")
+        return result
+    found = []
+    for num in re.findall(r"(?<![0-9])[0-9]{15}(?![0-9])", text):
+        if luhn_ok(num) and num not in found:
+            found.append(num)
+    result["imeis"] = found[:2]
+    m = re.search(r"MODEL:\s*([a-z0-9_]+)", text)
+    if m and m.group(1) in IPHONE_PARTS:
+        result["model_key"] = m.group(1)
+    return result
+
+
+def imei_lines_html(imeis):
+    lines = []
+    for i, num in enumerate(imeis):
+        label = "Імей телефону" if i == 0 else f"Імей телефону {i + 1}"
+        lines.append(f"📱 {label}: <code>{num}</code>")
+    return "\n".join(lines) + "\n" if lines else ""
+
+
+def imei_lines_md(imeis):
+    lines = []
+    for i, num in enumerate(imeis):
+        label = "Імей телефону" if i == 0 else f"Імей телефону {i + 1}"
+        lines.append(f"📱 *{label}:* {num}")
+    return "\n".join(lines) + "\n" if lines else ""
 
 
 def build_order_summary(data):
@@ -444,6 +648,7 @@ def build_order_summary(data):
     return (
         "📋 *Перевірте ваше замовлення:*\n\n"
         f"👤 *Працівник:* {data.get('employee_name', '')}\n"
+        f"{imei_lines_md(data.get('imeis', []))}"
         f"🗂 *Категорія:* {data.get('category', '')}\n"
         f"{model_line}"
         f"🔧 *Запчастини:*\n{parts_text}\n\nВсе вірно?"
@@ -505,9 +710,82 @@ async def receive_sticker_photo(update: Update, context: ContextTypes.DEFAULT_TY
     if not update.message.photo:
         await update.message.reply_text("⚠️ Надішліть саме фото стікера.")
         return WAITING_STICKER_PHOTO
-    context.user_data["sticker_photo_id"] = update.message.photo[-1].file_id
+    file_id = update.message.photo[-1].file_id
+    context.user_data["sticker_photo_id"] = file_id
+    wait_msg = await update.message.reply_text("⏳ Визначаю модель та IMEI...")
+    info = await read_sticker(context.bot, file_id)
+    context.user_data["imeis"] = info["imeis"]
+    try:
+        await wait_msg.delete()
+    except Exception:
+        pass
+    model_key = info["model_key"]
+    if not model_key:
+        keyboard = InlineKeyboardMarkup([
+            [InlineKeyboardButton("🔄 Надіслати фото ще раз", callback_data="retry_photo")],
+            [InlineKeyboardButton("📋 Це не iPhone / обрати вручну", callback_data="manual_category")],
+        ])
+        await update.message.reply_text(
+            "⚠️ Не вдалося визначити модель зі стікера.\n\nСфотографуйте стікер ще раз (чітко, без відблисків, щоб було видно напис моделі та IMEI).",
+            reply_markup=keyboard
+        )
+        return WAITING_STICKER_PHOTO
+    context.user_data["category"] = CATEGORIES["cat_iphone"]
+    context.user_data["iphone_model"] = IPHONE_MODELS_DICT.get(model_key, model_key)
+    context.user_data["iphone_model_key"] = model_key
+    context.user_data["selected_parts"] = []
+    context.user_data["show_all"] = False
+    note = "" if info["imeis"] else "⚠️ IMEI не вдалося прочитати - натисніть «✏️ Ввести IMEI вручну».\n\n"
+    await update.message.reply_text(
+        "✅ Фото отримано! Модель визначено автоматично - перевірте її.\n\n" + note + parts_screen_text(context.user_data),
+        reply_markup=build_parts_keyboard(model_key, [], False)
+    )
+    return CHOOSE_IPHONE_PARTS
+
+
+async def retry_photo(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    await query.answer()
+    await query.edit_message_text("📸 Надішліть фото стікера ще раз:")
+    return WAITING_STICKER_PHOTO
+
+
+async def manual_category(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    await query.answer()
     keyboard = [[InlineKeyboardButton(label, callback_data=key)] for key, label in CATEGORIES.items()]
-    await update.message.reply_text("✅ Фото отримано!\n\nОберіть категорію:", reply_markup=InlineKeyboardMarkup(keyboard))
+    keyboard.append([InlineKeyboardButton("✏️ Ввести IMEI вручну", callback_data="imei_manual")])
+    await query.edit_message_text("Оберіть категорію:", reply_markup=InlineKeyboardMarkup(keyboard))
+    return CHOOSE_CATEGORY
+
+
+async def imei_manual_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    await query.answer()
+    await query.edit_message_text("✏️ Введіть IMEI (15 цифр):")
+    return IMEI_MANUAL
+
+
+async def imei_manual_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    digits = re.sub(r"[^0-9]", "", update.message.text)
+    if len(digits) != 15:
+        await update.message.reply_text("⚠️ IMEI має містити рівно 15 цифр. Спробуйте ще раз:")
+        return IMEI_MANUAL
+    context.user_data["imeis"] = [digits]
+    warn = "" if luhn_ok(digits) else "\n⚠️ Контрольна цифра не збігається - перевірте, чи немає помилки."
+    model_key = context.user_data.get("iphone_model_key")
+    if model_key and context.user_data.get("iphone_model"):
+        await update.message.reply_text(
+            f"✅ IMEI збережено.{warn}\n\n" + parts_screen_text(context.user_data),
+            reply_markup=build_parts_keyboard(model_key, context.user_data.get("selected_parts", []), context.user_data.get("show_all", False))
+        )
+        return CHOOSE_IPHONE_PARTS
+    keyboard = [[InlineKeyboardButton(label, callback_data=key)] for key, label in CATEGORIES.items()]
+    keyboard.append([InlineKeyboardButton("✏️ Ввести IMEI вручну", callback_data="imei_manual")])
+    await update.message.reply_text(
+        f"✅ IMEI збережено: {digits}{warn}\n\nОберіть категорію:",
+        reply_markup=InlineKeyboardMarkup(keyboard)
+    )
     return CHOOSE_CATEGORY
 
 
@@ -546,16 +824,17 @@ async def choose_iphone_model(update: Update, context: ContextTypes.DEFAULT_TYPE
     context.user_data["iphone_model"] = model_name
     context.user_data["iphone_model_key"] = model_key
     context.user_data["selected_parts"] = []
+    context.user_data["show_all"] = False
     await query.edit_message_text(
-        f"Модель: *{model_name}*\n\nОберіть запчастини (можна декілька):",
-        parse_mode="Markdown",
-        reply_markup=build_parts_keyboard(model_key, [])
+        parts_screen_text(context.user_data),
+        reply_markup=build_parts_keyboard(model_key, [], False)
     )
     return CHOOSE_IPHONE_PARTS
 
 
 async def custom_model_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
     custom_text = update.message.text.strip()
+    context.user_data["parts_items"] = None
     context.user_data["parts_list"] = [custom_text]
     context.user_data["iphone_model"] = "Інша модель"
     keyboard = InlineKeyboardMarkup([
@@ -579,16 +858,21 @@ async def toggle_part(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await query.edit_message_text("📝 Напишіть що саме потрібно замовити (назва, артикул, або опис):")
         return OTHER_PART_TEXT
 
+    if query.data in ("show_all", "show_main"):
+        context.user_data["show_all"] = (query.data == "show_all")
+        await query.edit_message_text(
+            parts_screen_text(context.user_data),
+            reply_markup=build_parts_keyboard(model_key, context.user_data.get("selected_parts", []), context.user_data["show_all"])
+        )
+        return CHOOSE_IPHONE_PARTS
+
     if query.data == "confirm_parts":
-        selected = context.user_data.get("selected_parts", [])
-        if not selected:
+        items = selected_items(context.user_data)
+        if not items:
             await query.answer("⚠️ Оберіть хоча б одну запчастину!", show_alert=True)
             return CHOOSE_IPHONE_PARTS
-        parts = IPHONE_PARTS.get(model_key, [])
-        context.user_data["parts_list"] = [
-            f"{parts[int(pid[1:])][0]} (Арт. {parts[int(pid[1:])][1]})"
-            for pid in selected if pid[1:].isdigit() and int(pid[1:]) < len(parts)
-        ]
+        context.user_data["parts_items"] = items
+        context.user_data["parts_list"] = [item_to_text(it, model_key) for it in items]
         keyboard = InlineKeyboardMarkup([
             [InlineKeyboardButton("✅ Відправити замовлення", callback_data="send_order")],
             [InlineKeyboardButton("❌ Скасувати", callback_data="cancel_order")]
@@ -604,24 +888,18 @@ async def toggle_part(update: Update, context: ContextTypes.DEFAULT_TYPE):
         selected.append(part_id)
     context.user_data["selected_parts"] = selected
     await query.edit_message_text(
-        f"Модель: *{context.user_data.get('iphone_model', '')}*\n\nОберіть запчастини:",
-        parse_mode="Markdown",
-        reply_markup=build_parts_keyboard(model_key, selected)
+        parts_screen_text(context.user_data),
+        reply_markup=build_parts_keyboard(model_key, selected, context.user_data.get("show_all", False))
     )
     return CHOOSE_IPHONE_PARTS
 
 
 async def other_part_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
     other_text = update.message.text.strip()
-    model_key = context.user_data.get("iphone_model_key", "")
-    selected = context.user_data.get("selected_parts", [])
-    parts = IPHONE_PARTS.get(model_key, [])
-    parts_list = [
-        f"{parts[int(pid[1:])][0]} (Арт. {parts[int(pid[1:])][1]})"
-        for pid in selected if pid[1:].isdigit() and int(pid[1:]) < len(parts)
-    ]
-    parts_list.append(f"📝 Інше: {other_text}")
-    context.user_data["parts_list"] = parts_list
+    items = selected_items(context.user_data)
+    items.append((f"📝 Інше: {other_text}", None))
+    context.user_data["parts_items"] = items
+    context.user_data["parts_list"] = [item_to_text(it, context.user_data.get("iphone_model_key")) for it in items]
     keyboard = InlineKeyboardMarkup([
         [InlineKeyboardButton("✅ Відправити замовлення", callback_data="send_order")],
         [InlineKeyboardButton("❌ Скасувати", callback_data="cancel_order")]
@@ -634,11 +912,13 @@ async def back_to_categories(update: Update, context: ContextTypes.DEFAULT_TYPE)
     query = update.callback_query
     await query.answer()
     keyboard = [[InlineKeyboardButton(label, callback_data=key)] for key, label in CATEGORIES.items()]
+    keyboard.append([InlineKeyboardButton("✏️ Ввести IMEI вручну", callback_data="imei_manual")])
     await query.edit_message_text("Оберіть категорію:", reply_markup=InlineKeyboardMarkup(keyboard))
     return CHOOSE_CATEGORY
 
 
 async def free_text_parts(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    context.user_data["parts_items"] = None
     context.user_data["parts_list"] = [update.message.text.strip()]
     keyboard = InlineKeyboardMarkup([
         [InlineKeyboardButton("✅ Відправити замовлення", callback_data="send_order")],
@@ -656,28 +936,64 @@ async def confirm_order(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return ConversationHandler.END
 
     data = context.user_data
-    parts_text = "\n".join(f"  • {p}" for p in data.get("parts_list", []))
-    model_line = f"Модель: {data.get('iphone_model', '')}\n" if data.get("iphone_model") else ""
+    items = data.get("parts_items") or [(p, None) for p in data.get("parts_list", [])]
+    blocks = []
+    for n, (name, art) in enumerate(items, start=1):
+        short = short_type(name)
+        lines = [f"{n}. {esc(short or name)}"]
+        if short and short != name:
+            lines.append(esc(name))
+        if art:
+            lines.append(f"Артикул: {art}")
+        tag = tagon_for(data.get("iphone_model_key", ""), name) if data.get("parts_items") else None
+        if tag:
+            lines.append(f"➕ Тагон Luban\nАртикул: {tag['luban']}")
+            lines.append(f"⚠️ Якщо тагону Luban немає - замовити тагон JCID\nАртикул: {tag['jcid']}")
+        blocks.append("\n".join(lines))
+    parts_text = "\n\n".join(blocks)
+    model = data.get("iphone_model") or ""
+    if model.startswith("iPhone "):
+        model = model[len("iPhone "):]
+    if model:
+        model_line = f"Модель: {esc(model)}\n"
+    else:
+        model_line = f"Категорія: {esc(data.get('category', ''))}\n"
     group_message = (
-        "НОВЕ ЗАМОВЛЕННЯ ЗАПЧАСТИН\n\n"
-        f"Працівник: {data.get('employee_name', '')}\n"
-        f"Категорія: {data.get('category', '')}\n"
-        f"{model_line}"
-        f"Запчастини:\n{parts_text}"
-    )
+        "<b>📦 Замовлення запчастин</b>\n"
+        f"Майстер: <code>{esc(data.get('employee_name', ''))}</code>\n"
+        f"{model_line}\n"
+        f"{parts_text}\n\n"
+        f"{imei_lines_html(data.get('imeis', []))}"
+    ).rstrip("\n")
     try:
         user_id = update.effective_user.id
         done_keyboard = InlineKeyboardMarkup([
             [InlineKeyboardButton("✅ Замовлення зроблено", callback_data=f"order_done_{user_id}")],
             [InlineKeyboardButton("⏳ Немає на складі", callback_data=f"no_stock_{user_id}")]
         ])
-        await context.bot.send_photo(
-            chat_id=GROUP_CHAT_ID,
-            message_thread_id=ORDER_THREAD_ID if ORDER_THREAD_ID else None,
-            photo=data.get("sticker_photo_id"),
-            caption=group_message,
-            reply_markup=done_keyboard
-        )
+        if len(group_message) <= 1000:
+            await context.bot.send_photo(
+                chat_id=GROUP_CHAT_ID,
+                message_thread_id=ORDER_THREAD_ID if ORDER_THREAD_ID else None,
+                photo=data.get("sticker_photo_id"),
+                caption=group_message,
+                parse_mode="HTML",
+                reply_markup=done_keyboard
+            )
+        else:
+            # Підпис до фото обмежений 1024 символами: фото окремо, повне замовлення з кнопками - текстом
+            await context.bot.send_photo(
+                chat_id=GROUP_CHAT_ID,
+                message_thread_id=ORDER_THREAD_ID if ORDER_THREAD_ID else None,
+                photo=data.get("sticker_photo_id"),
+            )
+            await context.bot.send_message(
+                chat_id=GROUP_CHAT_ID,
+                message_thread_id=ORDER_THREAD_ID if ORDER_THREAD_ID else None,
+                text=group_message,
+                parse_mode="HTML",
+                reply_markup=done_keyboard
+            )
         await query.edit_message_text("Замовлення відправлено!")
     except Exception as e:
         logger.error(f"Error: {e}")
@@ -719,8 +1035,18 @@ async def history_photo(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not update.message.photo:
         await update.message.reply_text("⚠️ Надішліть саме фото штрихкоду.")
         return HISTORY_PHOTO
-    context.user_data["history_photo_id"] = update.message.photo[-1].file_id
-    await update.message.reply_text("✅ Фото отримано!\n\nЩо саме потрібно перевірити? Напишіть текстом:")
+    file_id = update.message.photo[-1].file_id
+    context.user_data["history_photo_id"] = file_id
+    wait_msg = await update.message.reply_text("⏳ Зчитую IMEI з фото...")
+    info = await read_sticker(context.bot, file_id)
+    imeis = info["imeis"]
+    context.user_data["imeis"] = imeis
+    try:
+        await wait_msg.delete()
+    except Exception:
+        pass
+    imei_note = ("\n📱 Імей телефону: " + ", ".join(imeis)) if imeis else ""
+    await update.message.reply_text(f"✅ Фото отримано!{imei_note}\n\nЩо саме потрібно перевірити? Напишіть текстом:")
     return HISTORY_TEXT
 
 
@@ -729,15 +1055,17 @@ async def history_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
     data = context.user_data
     group_message = (
         "ЗАПИТ НА ІСТОРІЮ ЗАМІНИ ЗАПЧАСТИН\n\n"
-        f"Працівник: {data.get('employee_name', '')}\n"
-        f"Що перевірити: {check_text}"
+        f"Працівник: {esc(data.get('employee_name', ''))}\n"
+        f"{imei_lines_html(data.get('imeis', []))}"
+        f"Що перевірити: {esc(check_text)}"
     )
     try:
         await context.bot.send_photo(
             chat_id=HISTORY_CHAT_ID,
             message_thread_id=HISTORY_THREAD_ID if HISTORY_THREAD_ID else None,
             photo=data.get("history_photo_id"),
-            caption=group_message
+            caption=group_message,
+            parse_mode="HTML"
         )
         await update.message.reply_text("✅ Запит відправлено!", reply_markup=get_main_menu(str(update.effective_user.id)))
     except Exception as e:
@@ -775,8 +1103,8 @@ async def handle_group_reply(update: Update, context: ContextTypes.DEFAULT_TYPE)
     # Regular reply — find worker by name
     worker_name = None
     for line in caption.split("\n"):
-        if "Працівник:" in line:
-            worker_name = line.replace("Працівник:", "").strip()
+        if "Працівник:" in line or "Майстер:" in line:
+            worker_name = line.replace("Працівник:", "").replace("Майстер:", "").strip()
             break
     if not worker_name:
         return
@@ -887,7 +1215,7 @@ async def no_stock(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user_id = int(query.data.replace("no_stock_", ""))
 
     # Get order info from caption
-    caption = query.message.caption or ""
+    caption = query.message.caption or query.message.text or ""
     
     # Update button - mark order as done + no stock
     await query.edit_message_reply_markup(
@@ -907,8 +1235,10 @@ async def no_stock(update: Update, context: ContextTypes.DEFAULT_TYPE):
     # Parse model and parts from caption
     order_info = ""
     for line in caption.split("\n"):
-        if "Модель:" in line or "Запчастини:" in line or line.startswith("  •"):
-            order_info += line.strip() + "\n"
+        stripped = line.strip()
+        if not stripped or stripped.startswith("📦") or stripped.startswith("Майстер:") or stripped.startswith("Працівник:") or stripped.startswith("НОВЕ ЗАМОВЛЕННЯ"):
+            continue
+        order_info += stripped + "\n"
     if not order_info:
         order_info = caption[:200]
 
@@ -1070,10 +1400,21 @@ def main():
     order_conv = ConversationHandler(
         entry_points=[MessageHandler(filters.TEXT & filters.Regex("Замовити запчастину"), order_start)],
         states={
-            WAITING_STICKER_PHOTO: [MessageHandler(filters.PHOTO, receive_sticker_photo)],
-            CHOOSE_CATEGORY: [CallbackQueryHandler(choose_category, pattern="^cat_")],
+            WAITING_STICKER_PHOTO: [
+                MessageHandler(filters.PHOTO, receive_sticker_photo),
+                CallbackQueryHandler(retry_photo, pattern="^retry_photo$"),
+                CallbackQueryHandler(manual_category, pattern="^manual_category$"),
+            ],
+            CHOOSE_CATEGORY: [
+                CallbackQueryHandler(choose_category, pattern="^cat_"),
+                CallbackQueryHandler(imei_manual_start, pattern="^imei_manual$"),
+            ],
+            IMEI_MANUAL: [MessageHandler(filters.TEXT & ~filters.COMMAND, imei_manual_text)],
             CHOOSE_IPHONE_MODEL: [CallbackQueryHandler(choose_iphone_model, pattern="^model_")],
-            CHOOSE_IPHONE_PARTS: [CallbackQueryHandler(toggle_part, pattern="^(toggle_|confirm_parts|other_part|back_to_models)")],
+            CHOOSE_IPHONE_PARTS: [
+                CallbackQueryHandler(imei_manual_start, pattern="^imei_manual$"),
+                CallbackQueryHandler(toggle_part, pattern="^(toggle_|confirm_parts|other_part|back_to_models|show_all|show_main)"),
+            ],
             OTHER_PART_TEXT: [MessageHandler(filters.TEXT & ~filters.COMMAND, other_part_text)],
             CUSTOM_MODEL_TEXT: [
                 CallbackQueryHandler(choose_iphone_model, pattern="^model_"),
