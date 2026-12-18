@@ -7,8 +7,10 @@ import re
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup, ReplyKeyboardMarkup, KeyboardButton
 from telegram.ext import (
     ApplicationBuilder, CommandHandler, MessageHandler, CallbackQueryHandler,
-    ConversationHandler, filters, ContextTypes
+    ConversationHandler, filters, ContextTypes, PicklePersistence
 )
+from telegram.ext import PersistenceInput
+from telegram.error import BadRequest
 
 logging.basicConfig(format='%(asctime)s - %(name)s - %(levelname)s - %(message)s', level=logging.INFO)
 logger = logging.getLogger(__name__)
@@ -20,6 +22,15 @@ HISTORY_THREAD_ID = int(os.environ.get("HISTORY_THREAD_ID", 0))
 ORDER_THREAD_ID = int(os.environ.get("ORDER_THREAD_ID", 0))
 TEAM_LEAD_ID = 306561318
 IMEI_MODEL = os.environ.get("IMEI_MODEL", "claude-sonnet-5-5")
+APPROVAL_CHAT_ID = int(os.environ.get("APPROVAL_CHAT_ID", "-1002552561696"))
+APPROVAL_THREADS = {
+    "supplier": (int(os.environ.get("APPROVAL_THREAD_SUPPLIER", "1")), "Постачальник"),
+    "tradein": (int(os.environ.get("APPROVAL_THREAD_TRADEIN", "2137")), "Trade-in"),
+}
+STATUS_PENDING = "⏳ Статус: Очікує відповіді"
+STATUS_DONE = "✅ Статус: Опрацьовано"
+APPROVAL_TEXT_LIMIT = 700
+MENU_TEXTS = ("Замовити запчастину", "Історія заміни запчастин", "Очікую запчастин", "Погодження ремонтів", "Очікування запчастин майстрів")
 REGLUE_NAME = "Переклейка"
 # Артикули переклейки по моделях: {"iphone_15": "123456", ...}. Поки порожньо.
 REGLUE_ARTICLES = {
@@ -59,6 +70,7 @@ except ImportError:
 WAITING_PARTS_MENU = 15
 (UNBIND_PHOTO, UNBIND_PART_REMOVE, UNBIND_PART_ADD) = range(12, 15)
 (IMEI_MANUAL,) = range(15, 16)
+(APR_DEPT, APR_PHOTO, APR_TEXT) = range(16, 19)
 
 IPHONE_MODELS_ROWS = [
     [("iphone_xr", "iPhone XR"), ("iphone_x", "iPhone X"), ("iphone_xs", "iPhone XS")],
@@ -598,7 +610,7 @@ def build_vision_prompt():
     )
 
 
-async def _vision_call(client, raw_b64, attempt):
+async def _vision_call(client, raw_b64, attempt, prompt=None):
     resp = await client.messages.create(
         model=IMEI_MODEL,
         max_tokens=300,
@@ -606,7 +618,7 @@ async def _vision_call(client, raw_b64, attempt):
             "role": "user",
             "content": [
                 {"type": "image", "source": {"type": "base64", "media_type": "image/jpeg", "data": raw_b64}},
-                {"type": "text", "text": build_vision_prompt()},
+                {"type": "text", "text": prompt or build_vision_prompt()},
             ],
         }],
     )
@@ -692,6 +704,7 @@ def get_main_menu(user_id=None):
     buttons = [
         [KeyboardButton("🛒 Замовити запчастину")],
         [KeyboardButton("📋 Історія заміни запчастин")],
+        [KeyboardButton("🤝 Погодження ремонтів")],
         [KeyboardButton("⏳ Очікую запчастин")],
     ]
     if user_id and int(user_id) == TEAM_LEAD_ID:
@@ -1189,6 +1202,273 @@ async def handle_group_reply(update: Update, context: ContextTypes.DEFAULT_TYPE)
         logger.error(f"Error sending reply to worker: {e}")
 
 
+# ---------- Погодження ремонтів ----------
+
+def build_approval_prompt():
+    return (
+        "На фото задня панель телефона з наклейками сервісу. Знайди ВНИЗУ білу наклейку зі штрихкодом. "
+        "На ній зазвичай: 1) рядок з назвою пристрою, наприклад «14 Pro Max 512 Gold used» або «15 128 black used»; "
+        "2) під ним номер з 15 цифр - це IMEI; перепиши його РІВНО так, як надруковано, разом з літерою в кінці, якщо вона є; "
+        "3) під штрихкодом інший номер, який починається на 3000 - це НЕ IMEI, ігноруй його. "
+        "Наклейки з рукописним текстом ігноруй.\n\n"
+        "Відповідь суворо в такому форматі, без зайвого тексту:\n"
+        "IMEI: <15 цифр>\n"
+        "DEVICE: <рядок з назвою пристрою РІВНО як надруковано на наклейці, або UNKNOWN>\n\n"
+        "Якщо є IMEI 1 та IMEI 2 - напиши обидва рядками IMEI. Цифри читай уважно по одній, не вгадуй."
+    )
+
+
+async def read_approval_sticker(bot, file_id):
+    """Returns {"imeis": [...], "bad_imeis": [...], "device": str or ''}."""
+    result = {"imeis": [], "bad_imeis": [], "device": ""}
+    api_key = os.environ.get("ANTHROPIC_API_KEY")
+    if not api_key or AsyncAnthropic is None:
+        return result
+    try:
+        tg_file = await bot.get_file(file_id)
+        raw = bytes(await tg_file.download_as_bytearray())
+        raw_b64 = base64.b64encode(raw).decode()
+        client = AsyncAnthropic(api_key=api_key, timeout=40.0)
+        prompt = build_approval_prompt()
+        outputs = await asyncio.gather(
+            _vision_call(client, raw_b64, 1, prompt), _vision_call(client, raw_b64, 2, prompt),
+            return_exceptions=True,
+        )
+    except Exception as e:
+        logger.error(f"Approval sticker read error: {e}")
+        return result
+    valid, bad, devices = {}, [], []
+    for out in outputs:
+        if isinstance(out, Exception):
+            logger.error(f"Approval sticker attempt failed: {out}")
+            continue
+        for num in re.findall(r"(?<![0-9A-Za-z])[0-9]{15}[A-Za-z]?(?![0-9A-Za-z])", out):
+            if luhn_ok(num[:15]):
+                valid[num] = valid.get(num, 0) + 1
+            elif num not in bad:
+                bad.append(num)
+        m = re.search(r"DEVICE:\s*(.+)", out)
+        if m:
+            dev = m.group(1).strip()
+            if dev and dev.upper() != "UNKNOWN":
+                devices.append(dev)
+    result["imeis"] = [n for n, _ in sorted(valid.items(), key=lambda kv: -kv[1])][:2]
+    result["bad_imeis"] = [n for n in bad if n not in valid][:2]
+    if devices:
+        result["device"] = max(set(devices), key=devices.count)
+    return result
+
+
+def approval_dept_keyboard():
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton("📦 Постачальник", callback_data="apr_supplier")],
+        [InlineKeyboardButton("🔄 Trade-in", callback_data="apr_tradein")],
+        [InlineKeyboardButton("❌ Скасувати", callback_data="apr_cancel")],
+    ])
+
+
+def approval_cancel_keyboard():
+    return InlineKeyboardMarkup([[InlineKeyboardButton("❌ Скасувати", callback_data="apr_cancel")]])
+
+
+async def approval_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user_id = str(update.effective_user.id)
+    users = context.bot_data.get("users", {})
+    if user_id not in users:
+        await update.message.reply_text("⚠️ Спочатку введіть /start")
+        return ConversationHandler.END
+    context.user_data.clear()
+    await update.message.reply_text("🤝 Погодження ремонту\n\nКому надіслати запит?", reply_markup=approval_dept_keyboard())
+    return APR_DEPT
+
+
+async def approval_choose_dept(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    await query.answer()
+    key = query.data.replace("apr_", "")
+    if key not in APPROVAL_THREADS:
+        return APR_DEPT
+    context.user_data["apr_dept"] = key
+    await query.edit_message_text(
+        f"📍 Відділ: {APPROVAL_THREADS[key][1]}\n\n📸 Надішліть фото стікера з IMEI:",
+        reply_markup=approval_cancel_keyboard(),
+    )
+    return APR_PHOTO
+
+
+async def approval_photo(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not update.message.photo:
+        await update.message.reply_text("⚠️ Надішліть саме фото стікера.", reply_markup=approval_cancel_keyboard())
+        return APR_PHOTO
+    file_id = update.message.photo[-1].file_id
+    context.user_data["apr_photo"] = file_id
+    wait_msg = await update.message.reply_text("⏳ Читаю стікер...")
+    info = await read_approval_sticker(context.bot, file_id)
+    try:
+        await wait_msg.delete()
+    except Exception:
+        pass
+    imeis = info["imeis"] or info["bad_imeis"]
+    context.user_data["apr_imeis"] = imeis
+    context.user_data["apr_device"] = info["device"]
+    if not imeis and not info["device"]:
+        keyboard = InlineKeyboardMarkup([
+            [InlineKeyboardButton("➡️ Продовжити без розпізнавання", callback_data="apr_skip")],
+            [InlineKeyboardButton("❌ Скасувати", callback_data="apr_cancel")],
+        ])
+        await update.message.reply_text(
+            "⚠️ Не вдалося прочитати стікер.\n\nСфотографуйте ще раз (чітко, без відблисків) або продовжіть без розпізнавання.",
+            reply_markup=keyboard,
+        )
+        return APR_PHOTO
+    lines = ["✅ Стікер прочитано:"]
+    if info["device"]:
+        lines.append(f"📱 {info['device']}")
+    for i, num in enumerate(imeis):
+        lines.append(f"IMEI{'' if i == 0 else ' ' + str(i + 1)}: {num}")
+    if not info["imeis"] and info["bad_imeis"]:
+        lines.append("\n⚠️ IMEI не пройшов перевірку - ймовірно, помилка зчитування. Якщо щось не так, скасуйте й надішліть фото ще раз.")
+    lines.append("\n✍️ Тепер опишіть, який ремонт потрібно погодити:")
+    await update.message.reply_text("\n".join(lines), reply_markup=approval_cancel_keyboard())
+    return APR_TEXT
+
+
+async def approval_skip(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    await query.answer()
+    await query.edit_message_text("✍️ Опишіть, який ремонт потрібно погодити (вкажіть модель і IMEI в тексті):", reply_markup=approval_cancel_keyboard())
+    return APR_TEXT
+
+
+async def approval_cancel_cb(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    await query.answer()
+    context.user_data.clear()
+    await query.edit_message_text("❌ Скасовано.")
+    await context.bot.send_message(chat_id=query.message.chat_id, text="Головне меню 👇", reply_markup=get_main_menu(str(update.effective_user.id)))
+    return ConversationHandler.END
+
+
+def build_approval_caption(problem, device, imeis, worker_id, surname, username):
+    name_html = f'<a href="tg://user?id={worker_id}">{esc(surname)}</a>'
+    who = f"{esc(device)} · {name_html}" if device else name_html
+    if username:
+        who += f" @{esc(username)}"
+    lines = [esc(problem), "", who]
+    for i, num in enumerate(imeis):
+        lines.append(f"IMEI{'' if i == 0 else ' ' + str(i + 1)}: <code>{esc(num)}</code>")
+    lines += ["", STATUS_PENDING]
+    return "\n".join(lines)
+
+
+async def approval_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    text = (update.message.text or "").strip()
+    if any(t in text for t in MENU_TEXTS):
+        await update.message.reply_text("Ви в процесі погодження. Натисніть «❌ Скасувати» або допишіть опис ремонту.", reply_markup=approval_cancel_keyboard())
+        return APR_TEXT
+    if len(text) > APPROVAL_TEXT_LIMIT:
+        await update.message.reply_text(
+            f"⚠️ Забагато тексту ({len(text)} символів). Скоротіть до {APPROVAL_TEXT_LIMIT} і надішліть ще раз.",
+            reply_markup=approval_cancel_keyboard(),
+        )
+        return APR_TEXT
+    user = update.effective_user
+    uid = str(user.id)
+    full_name = context.bot_data.get("users", {}).get(uid, user.first_name or "Майстер")
+    surname = full_name.split()[0] if full_name else "Майстер"
+    dept = context.user_data.get("apr_dept", "supplier")
+    thread_id, dept_name = APPROVAL_THREADS[dept]
+    caption = build_approval_caption(
+        text, context.user_data.get("apr_device", ""), context.user_data.get("apr_imeis", []),
+        user.id, surname, user.username,
+    )
+    photo = context.user_data.get("apr_photo")
+    try:
+        try:
+            sent = await context.bot.send_photo(
+                chat_id=APPROVAL_CHAT_ID, message_thread_id=thread_id, photo=photo,
+                caption=caption, parse_mode="HTML",
+            ) if photo else await context.bot.send_message(
+                chat_id=APPROVAL_CHAT_ID, message_thread_id=thread_id, text=caption, parse_mode="HTML",
+            )
+        except BadRequest as e:
+            if "thread" not in str(e).lower():
+                raise
+            logger.warning(f"Thread {thread_id} not found, sending without thread: {e}")
+            sent = await context.bot.send_photo(
+                chat_id=APPROVAL_CHAT_ID, photo=photo, caption=caption, parse_mode="HTML",
+            ) if photo else await context.bot.send_message(
+                chat_id=APPROVAL_CHAT_ID, text=caption, parse_mode="HTML",
+            )
+    except Exception as e:
+        logger.error(f"Approval send error: {e}")
+        await update.message.reply_text("⚠️ Не вдалося надіслати запит у групу. Спробуйте ще раз або скажіть тімліду.", reply_markup=get_main_menu(uid))
+        return ConversationHandler.END
+    approvals = context.bot_data.setdefault("approvals", {})
+    approvals[str(sent.message_id)] = {"worker_id": user.id, "worker_msg_id": update.message.message_id}
+    if len(approvals) > 500:
+        for k in list(approvals)[:len(approvals) - 500]:
+            approvals.pop(k, None)
+    context.user_data.clear()
+    await update.message.reply_text(
+        f"✅ Запит надіслано ({dept_name}). Відповідь менеджера прийде сюди.",
+        reply_markup=get_main_menu(uid),
+    )
+    return ConversationHandler.END
+
+
+async def handle_approval_reply(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    message = update.message
+    if not message or not message.reply_to_message or not message.from_user or message.from_user.is_bot:
+        return
+    original = message.reply_to_message
+    if not original.from_user or not original.from_user.is_bot:
+        return
+    caption = original.caption or original.text or ""
+    if "Статус:" not in caption:
+        return
+    stored = context.bot_data.get("approvals", {}).get(str(original.message_id), {})
+    worker_id = stored.get("worker_id")
+    entities = original.caption_entities or original.entities or ()
+    if not worker_id:
+        for ent in entities:
+            if ent.type == "text_link" and ent.url and ent.url.startswith("tg://user?id="):
+                try:
+                    worker_id = int(ent.url.split("=", 1)[1])
+                except ValueError:
+                    pass
+                break
+    if not worker_id:
+        return
+    manager_name = message.from_user.full_name or "Менеджер"
+    reply_text = message.text or message.caption or ""
+    reply_to = stored.get("worker_msg_id")
+    try:
+        if message.text:
+            await context.bot.send_message(
+                chat_id=worker_id,
+                text=f"💬 Відповідь від {manager_name}:\n\n{reply_text}",
+                reply_to_message_id=reply_to, allow_sending_without_reply=True,
+            )
+        else:
+            await context.bot.send_message(
+                chat_id=worker_id, text=f"💬 Відповідь від {manager_name}:",
+                reply_to_message_id=reply_to, allow_sending_without_reply=True,
+            )
+            await context.bot.copy_message(chat_id=worker_id, from_chat_id=message.chat_id, message_id=message.message_id)
+    except Exception as e:
+        logger.error(f"Approval reply to worker failed: {e}")
+        return
+    if STATUS_PENDING in caption:
+        try:
+            if original.caption:
+                await original.edit_caption(caption=original.caption_html.replace(STATUS_PENDING, STATUS_DONE), parse_mode="HTML")
+            else:
+                await original.edit_text(original.text_html.replace(STATUS_PENDING, STATUS_DONE), parse_mode="HTML")
+        except BadRequest as e:
+            logger.warning(f"Approval status edit failed: {e}")
+
+
 async def unbind_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user_id = str(update.effective_user.id)
     users = context.bot_data.get("users", {})
@@ -1449,7 +1729,14 @@ async def cancel(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 def main():
-    app = ApplicationBuilder().token(BOT_TOKEN).job_queue(None).build()
+    data_dir = "/data" if os.path.isdir("/data") and os.access("/data", os.W_OK) else os.path.dirname(os.path.abspath(__file__))
+    persistence = PicklePersistence(
+        filepath=os.path.join(data_dir, "bot_data.pickle"),
+        store_data=PersistenceInput(bot_data=True, user_data=False, chat_data=False, callback_data=False),
+        update_interval=30,
+    )
+    logger.info(f"Persistence file: {os.path.join(data_dir, 'bot_data.pickle')}")
+    app = ApplicationBuilder().token(BOT_TOKEN).persistence(persistence).job_queue(None).build()
 
     reg_conv = ConversationHandler(
         entry_points=[CommandHandler("start", start)],
@@ -1507,8 +1794,24 @@ def main():
         name="history", persistent=False, allow_reentry=True,
     )
 
+    approval_conv = ConversationHandler(
+        entry_points=[MessageHandler(filters.TEXT & filters.Regex("Погодження ремонтів"), approval_start)],
+        states={
+            APR_DEPT: [CallbackQueryHandler(approval_choose_dept, pattern="^apr_(supplier|tradein)$")],
+            APR_PHOTO: [
+                MessageHandler(filters.PHOTO, approval_photo),
+                CallbackQueryHandler(approval_skip, pattern="^apr_skip$"),
+            ],
+            APR_TEXT: [MessageHandler(filters.TEXT & ~filters.COMMAND, approval_text)],
+        },
+        fallbacks=[CommandHandler("cancel", cancel), CallbackQueryHandler(approval_cancel_cb, pattern="^apr_cancel$")],
+        name="approval", persistent=False, allow_reentry=True,
+    )
+
     app.add_handler(CommandHandler("menu", menu))
+    app.add_handler(MessageHandler(filters.Chat(APPROVAL_CHAT_ID) & filters.REPLY, handle_approval_reply))
     app.add_handler(reg_conv)
+    app.add_handler(approval_conv)
     app.add_handler(order_conv)
     app.add_handler(history_conv)
     app.add_handler(CallbackQueryHandler(order_done, pattern="^order_done_"))
