@@ -552,6 +552,13 @@ def short_type(name):
     return None
 
 
+def num_emoji(n):
+    keycaps = {10: "🔟"}
+    if 1 <= n <= 9:
+        return f"{n}\ufe0f\u20e3"
+    return keycaps.get(n, f"{n})")
+
+
 def esc(text):
     return html.escape(str(text), quote=False)
 
@@ -989,34 +996,38 @@ async def confirm_order(update: Update, context: ContextTypes.DEFAULT_TYPE):
     for name, art in items:
         n += 1
         if from_list and not name.startswith("📝"):
-            line = f"{n}) <b>{esc(name)}</b>"
+            line = f"{num_emoji(n)} <b>{esc(name)}</b>"
         else:
-            line = f"{n}) {esc(name)}"
+            line = f"{num_emoji(n)} {esc(name)}"
         if art:
             line += f" - <code>{art}</code>"
-        blocks.append(line)
         tag = tagon_for(data.get("iphone_model_key", ""), name) if from_list else None
         if tag:
             n += 1
-            blocks.append(f"{n}) Тагон Luban - <code>{tag['luban']}</code>")
-            blocks.append(
-                "⚠️ Якщо тагону Luban немає - замовити тагон JCID\n"
+            line += (
+                f"\n\n{num_emoji(n)} <b>Tag-on Luban</b> - <code>{tag['luban']}</code>\n"
+                "⚠️ Якщо Tag-on Luban немає - замовити <b>Tag-on JCID</b>\n"
                 f"Артикул: <code>{tag['jcid']}</code>"
             )
+        blocks.append(line)
     parts_text = "<b>Потрібно замовити 👇</b>\n\n" + "\n\n".join(blocks)
     model = data.get("iphone_model") or ""
     if model.startswith("iPhone "):
         model = model[len("iPhone "):]
     if model:
-        model_line = f"Модель: {esc(model)}\n"
+        model_line = f"<b>📱 Модель: {esc(model)}</b>\n"
     else:
-        model_line = f"Категорія: {esc(data.get('category', ''))}\n"
+        model_line = f"<b>🗂 Категорія: {esc(data.get('category', ''))}</b>\n"
+    imei_lines = ""
+    for i, num in enumerate(data.get("imeis", [])):
+        label = "Імей телефону" if i == 0 else f"Імей телефону {i + 1}"
+        imei_lines += f"➡️ {label}: <code>{num}</code>\n"
     group_message = (
         "<b>📦 Замовлення запчастин</b>\n"
-        f"Майстер: <code>{esc(data.get('employee_name', ''))}</code>\n"
-        f"{model_line}\n"
-        f"{parts_text}\n\n"
-        f"{imei_lines_html(data.get('imeis', []))}"
+        f"Майстер: <code>{esc(data.get('employee_name', ''))}</code>\n\n"
+        f"{model_line}"
+        f"{imei_lines}\n"
+        f"{parts_text}"
     ).rstrip("\n")
     try:
         user_id = update.effective_user.id
