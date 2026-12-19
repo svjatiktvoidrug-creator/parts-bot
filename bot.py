@@ -1160,14 +1160,14 @@ async def history_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
     data = context.user_data
     lines = [
         '🔷 <b>Запит "подивитись що мінялось":</b>',
+        f"<b>Майстер:</b> <code>{esc(data.get('employee_name', ''))}</code>",
         "",
-        f"Майстер: <code>{esc(data.get('employee_name', ''))}</code>",
     ]
     if data.get("history_device"):
         lines.append(f"📱 <b>Модель:</b> {esc(data['history_device'])}")
     for i, num in enumerate(data.get("imeis", [])):
-        lines.append(f"➡️ Імей телефону{'' if i == 0 else ' ' + str(i + 1)}: <code>{esc(num)}</code>")
-    lines += ["", "Опис від майстра:", esc(check_text)]
+        lines.append(f"➡️ <b>Імей телефону{'' if i == 0 else ' ' + str(i + 1)}:</b> <code>{esc(num)}</code>")
+    lines += ["", "<b>Потрібно подивитись? 👇</b>", esc(check_text)]
     group_message = "\n".join(lines)
     try:
         sent = await context.bot.send_photo(
@@ -2468,7 +2468,7 @@ LONG_DAYS = 4
 CRIT_DAYS = 8
 IMEI_ROW_RE = re.compile(r"^\s*[^\W\d_]{0,2}(\d{15})[^\W\d_]{0,2}\.?\s*$")
 IMEI_SUSPECT_RE = re.compile(r"^\s*[^\W\d_]{0,2}(\d{13,14})[^\W\d_]{0,2}\.?\s*$")
-PHONE_CB_RE = r"^cab_(assign|asm_|asgok|phs|pm_|rgall|ret|rm_|rt_|rok|rall|search|stock|stkok|bad|bo_|adm|at_)"
+PHONE_CB_RE = r"^cab_(assign|asm_|asgok|phs|pm_|rgall|ret|rm_|rt_|rok|rall|search|stock|stkok|bad|bo_|adm|at_|pe_|pf_|pd_|pdy_)"
 
 
 def is_admin(uid):
@@ -2949,7 +2949,9 @@ async def cab_phone_callback(update: Update, context: ContextTypes.DEFAULT_TYPE)
             blocks = [phone_block(p, now) for p in items]
         text = head + "\n\n" + ("\n\n".join(blocks) if blocks else "Немає телефонів.")
         chunks = split_chunks(text)
-        kb = InlineKeyboardMarkup([[InlineKeyboardButton("⬅️ Назад", callback_data="cab_phs")]])
+        kb_rows = [[InlineKeyboardButton(f"✏️ {(p['model'] or 'без моделі')[:24]} · …{p['digits'][-6:]}", callback_data=f"cab_pe_{p['digits']}")] for p in items[:40]]
+        kb_rows.append([InlineKeyboardButton("⬅️ Назад", callback_data="cab_phs")])
+        kb = InlineKeyboardMarkup(kb_rows)
         await _safe_edit(query, chunks[0], kb if len(chunks) == 1 else None)
         for i, ch in enumerate(chunks[1:], 1):
             await context.bot.send_message(chat_id=query.message.chat_id, text=ch, parse_mode="HTML", reply_markup=kb if i == len(chunks) - 1 else None)
@@ -2996,6 +2998,34 @@ async def cab_phone_callback(update: Update, context: ContextTypes.DEFAULT_TYPE)
         rows.append([InlineKeyboardButton("Повернути всі", callback_data="cab_rall")])
         rows.append([InlineKeyboardButton("⬅️ Назад", callback_data="cab_ret")])
         await _safe_edit(query, f"↩️ <b>{esc(users.get(uid, '?'))}</b>: відмітьте, які екрани повернулись:", InlineKeyboardMarkup(rows))
+    elif d.startswith("cab_pe_") or d.startswith("cab_pf_") or d.startswith("cab_pd_") or d.startswith("cab_pdy_"):
+        if d.startswith("cab_pf_"):
+            field, dg = d[len("cab_pf_"):].split("_", 1)
+        else:
+            field, dg = "", d.split("_", 2)[2]
+        p = db.get(dg)
+        if not p:
+            await _safe_edit(query, "Телефон не знайдено (можливо, вже видалений).", back)
+            return
+        to_master = InlineKeyboardMarkup([[InlineKeyboardButton("⬅️ До майстра", callback_data=f"cab_pm_{p['uid']}")]])
+        if d.startswith("cab_pf_"):
+            context.user_data["cab"] = {"stage": "edit_phone", "field": field, "digits": dg}
+            what = "нову модель (наприклад: 15 128 black used)" if field == "m" else "правильний IMEI (15 цифр)"
+            await _safe_edit(query, phone_block(p, now, users) + f"\n\n✏️ Надішліть {what}:", InlineKeyboardMarkup([[InlineKeyboardButton("❌ Скасувати", callback_data=f"cab_pe_{dg}")]]))
+        elif d.startswith("cab_pdy_"):
+            db.pop(dg, None)
+            context.bot_data.get("bad_imeis", {}).pop(dg, None)
+            await _safe_edit(query, "🗑 Телефон видалено.", to_master)
+        elif d.startswith("cab_pd_"):
+            await _safe_edit(query, phone_block(p, now, users) + "\n\n🗑 Видалити цей телефон зі списку майстра?", InlineKeyboardMarkup([
+                [InlineKeyboardButton("🗑 Так, видалити", callback_data=f"cab_pdy_{dg}")],
+                [InlineKeyboardButton("⬅️ Ні", callback_data=f"cab_pe_{dg}")]]))
+        else:
+            context.user_data.pop("cab", None)
+            await _safe_edit(query, phone_block(p, now, users), InlineKeyboardMarkup([
+                [InlineKeyboardButton("✏️ Модель", callback_data=f"cab_pf_m_{dg}"), InlineKeyboardButton("✏️ IMEI", callback_data=f"cab_pf_i_{dg}")],
+                [InlineKeyboardButton("🗑 Видалити", callback_data=f"cab_pd_{dg}")],
+                [InlineKeyboardButton("⬅️ До майстра", callback_data=f"cab_pm_{p['uid']}")]]))
     elif d == "cab_search":
         context.user_data["cab"] = {"stage": "search"}
         await _safe_edit(query, "🔎 Введіть IMEI (15 цифр) або кілька останніх цифр (від 4):", back)
@@ -3104,6 +3134,43 @@ async def phones_router_step(update, context, cab):
             kb_rows.append([InlineKeyboardButton("❌ Скасувати", callback_data="cab_home")])
             await msg.reply_text(f"📋 <b>Майстру {esc(users.get(cab['uid'], '?'))}:</b>\n\n" + "\n".join(lines), parse_mode="HTML", reply_markup=InlineKeyboardMarkup(kb_rows))
         schedule_debounce(context, cab, finish)
+        return True
+    if stage == "edit_phone":
+        text = (msg.text or "").strip()
+        db = phones_db(context)
+        p = db.get(cab.get("digits"))
+        if not p:
+            context.user_data.pop("cab", None)
+            await msg.reply_text("Телефон не знайдено.", reply_markup=back)
+            return True
+        to_master = InlineKeyboardMarkup([[InlineKeyboardButton("⬅️ До майстра", callback_data=f"cab_pm_{p['uid']}")]])
+        if cab.get("field") == "m":
+            if not text or len(text) > 80:
+                await msg.reply_text("⚠️ Введіть модель (до 80 символів).")
+                return True
+            p["model"] = text
+            add_history(p, "модель змінено адміном")
+        else:
+            m = re.fullmatch(IMEI_TOKEN_RE, text.replace(" ", ""))
+            dg = digits_of(text) if m else ""
+            if len(dg) != 15:
+                await msg.reply_text("⚠️ IMEI має містити 15 цифр. Надішліть ще раз.")
+                return True
+            if dg != p["digits"] and dg in db:
+                await msg.reply_text("⚠️ Такий IMEI вже є в базі в іншого запису. Перевірте номер.")
+                return True
+            old_dg = p["digits"]
+            db.pop(old_dg, None)
+            context.bot_data.get("bad_imeis", {}).pop(old_dg, None)
+            p["imei"], p["digits"] = text.replace(" ", ""), dg
+            p["flag"] = not luhn_ok(dg)
+            if p["flag"]:
+                context.bot_data.setdefault("bad_imeis", {})[dg] = {"imei": p["imei"], "model": p["model"], "why": "не проходить перевірку (введено вручну)", "ts": time.time()}
+            db[dg] = p
+            add_history(p, "IMEI змінено адміном")
+        context.user_data.pop("cab", None)
+        warn = "\n\n❗ IMEI не проходить перевірку, звірте з *#06#." if p.get("flag") else ""
+        await msg.reply_text("✅ Збережено:\n\n" + phone_block(p, time.time(), users) + warn, parse_mode="HTML", reply_markup=to_master)
         return True
     if stage == "search":
         text = (msg.text or "").strip()
