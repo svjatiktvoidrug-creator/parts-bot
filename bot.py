@@ -1491,9 +1491,11 @@ async def _approval_send(update, context, apr):
         await update.message.reply_text("⚠️ Не вдалося надіслати запит у групу. Спробуйте ще раз або скажіть тімліду.", reply_markup=get_main_menu(uid))
         return
     approvals = context.bot_data.setdefault("approvals", {})
-    entry = {"worker_id": user.id, "worker_msg_id": media[0][0], "main_id": sent_list[0].message_id, "caption": caption}
+    entry = {"worker_id": user.id, "worker_msg_id": media[0][0], "main_id": sent_list[0].message_id, "caption": caption, "thread_id": thread_id}
     for m in sent_list:
         approvals[str(m.message_id)] = entry
+    for item in media:
+        remember_worker_msg(context, user.id, item[0], entry["main_id"], thread_id)
     if len(approvals) > 800:
         for k in list(approvals)[:len(approvals) - 800]:
             approvals.pop(k, None)
@@ -1503,6 +1505,69 @@ async def _approval_send(update, context, apr):
         f"✅ Запит надіслано ({dept_name}). Відповідь менеджера прийде сюди.{note}",
         reply_markup=get_main_menu(uid),
     )
+
+
+def remember_worker_msg(context, worker_id, worker_msg_id, main_id, thread_id):
+    store = context.bot_data.setdefault("approval_by_worker", {})
+    store[f"{worker_id}:{worker_msg_id}"] = {"main_id": main_id, "thread_id": thread_id}
+    if len(store) > 2000:
+        for k in list(store)[:len(store) - 2000]:
+            store.pop(k, None)
+
+
+async def handle_worker_followup(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Worker replies (Telegram reply) to his approval request / manager answer -> forwarded to the approvals group."""
+    msg = update.message
+    if not msg or not msg.reply_to_message or not update.effective_user:
+        return
+    if context.user_data.get("apr") or context.user_data.get("cab"):
+        return
+    user = update.effective_user
+    info = context.bot_data.get("approval_by_worker", {}).get(f"{user.id}:{msg.reply_to_message.message_id}")
+    if not info:
+        return
+    approvals = context.bot_data.setdefault("approvals", {})
+    main_entry = approvals.get(str(info["main_id"]), {})
+    full_name = context.bot_data.get("users", {}).get(str(user.id), user.first_name or "Майстер")
+    surname = full_name.split()[0] if full_name else "Майстер"
+    who = f"@{user.username}" if user.username else surname
+    header = f'Від: <a href="tg://user?id={user.id}">{esc(who)}</a>'
+    kw = {"message_thread_id": info["thread_id"]} if info.get("thread_id") else {}
+    try:
+        if msg.text:
+            sent = await context.bot.send_message(
+                chat_id=APPROVAL_CHAT_ID, text=f"{header}\n{esc(msg.text)}", parse_mode="HTML",
+                reply_to_message_id=info["main_id"], allow_sending_without_reply=True, **kw,
+            )
+            sent_ids = [sent.message_id]
+        else:
+            head = await context.bot.send_message(
+                chat_id=APPROVAL_CHAT_ID, text=header, parse_mode="HTML",
+                reply_to_message_id=info["main_id"], allow_sending_without_reply=True, **kw,
+            )
+            copied = await context.bot.copy_message(
+                chat_id=APPROVAL_CHAT_ID, from_chat_id=msg.chat_id, message_id=msg.message_id,
+                reply_to_message_id=info["main_id"], allow_sending_without_reply=True, **kw,
+            )
+            sent_ids = [head.message_id, copied.message_id]
+    except Exception as e:
+        logger.error(f"Worker follow-up send error: {e}")
+        await msg.reply_text("⚠️ Не вдалося передати повідомлення. Спробуйте ще раз.")
+        raise ApplicationHandlerStop
+    for sid in sent_ids:
+        approvals[str(sid)] = {"worker_id": user.id, "worker_msg_id": msg.message_id, "main_id": info["main_id"], "thread_id": info.get("thread_id")}
+    remember_worker_msg(context, user.id, msg.message_id, info["main_id"], info.get("thread_id"))
+    # status goes back to "waiting" until a manager answers again
+    cur = main_entry.get("caption", "")
+    if STATUS_DONE in cur:
+        new_html = cur.replace(STATUS_DONE, STATUS_PENDING)
+        try:
+            await context.bot.edit_message_caption(chat_id=APPROVAL_CHAT_ID, message_id=info["main_id"], caption=new_html, parse_mode="HTML")
+            main_entry["caption"] = new_html
+        except BadRequest as e:
+            logger.warning(f"Status revert failed: {e}")
+    await msg.reply_text("✅ Передано менеджерам.", reply_to_message_id=msg.message_id)
+    raise ApplicationHandlerStop
 
 
 async def handle_approval_reply(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -1530,24 +1595,29 @@ async def handle_approval_reply(update: Update, context: ContextTypes.DEFAULT_TY
     manager_name = message.from_user.full_name or "Менеджер"
     reply_text = message.text or message.caption or ""
     reply_to = stored.get("worker_msg_id")
+    main_id = stored.get("main_id", original.message_id)
+    thread_id = stored.get("thread_id")
     try:
         if message.text:
-            await context.bot.send_message(
+            sent_w = [await context.bot.send_message(
                 chat_id=worker_id,
                 text=f"💬 Відповідь від {manager_name}:\n\n{reply_text}",
                 reply_to_message_id=reply_to, allow_sending_without_reply=True,
-            )
+            )]
         else:
-            await context.bot.send_message(
+            head = await context.bot.send_message(
                 chat_id=worker_id, text=f"💬 Відповідь від {manager_name}:",
                 reply_to_message_id=reply_to, allow_sending_without_reply=True,
             )
-            await context.bot.copy_message(chat_id=worker_id, from_chat_id=message.chat_id, message_id=message.message_id)
+            copied = await context.bot.copy_message(chat_id=worker_id, from_chat_id=message.chat_id, message_id=message.message_id)
+            sent_w = [head, copied]
+        for m_ in sent_w:
+            remember_worker_msg(context, worker_id, m_.message_id, main_id, thread_id)
     except Exception as e:
         logger.error(f"Approval reply to worker failed: {e}")
         return
-    main_id = stored.get("main_id", original.message_id)
-    cur_caption_html = stored.get("caption") or original.caption_html or original.text_html or ""
+    main_entry = context.bot_data.get("approvals", {}).get(str(main_id), stored)
+    cur_caption_html = main_entry.get("caption") or original.caption_html or original.text_html or ""
     if STATUS_PENDING in cur_caption_html:
         new_html = cur_caption_html.replace(STATUS_PENDING, STATUS_DONE)
         try:
@@ -1555,8 +1625,8 @@ async def handle_approval_reply(update: Update, context: ContextTypes.DEFAULT_TY
                 await context.bot.edit_message_caption(chat_id=message.chat_id, message_id=main_id, caption=new_html, parse_mode="HTML")
             else:
                 await context.bot.edit_message_text(chat_id=message.chat_id, message_id=main_id, text=new_html, parse_mode="HTML")
-            if stored:
-                stored["caption"] = new_html
+            if main_entry:
+                main_entry["caption"] = new_html
         except BadRequest as e:
             logger.warning(f"Approval status edit failed: {e}")
 
@@ -2462,6 +2532,7 @@ def main():
     app.add_handler(reg_conv)
     app.add_handler(MessageHandler(filters.ChatType.PRIVATE & (filters.TEXT | filters.PHOTO | filters.VIDEO), approval_router), group=-1)
     app.add_handler(MessageHandler(filters.ChatType.PRIVATE & (filters.TEXT | filters.PHOTO | filters.Document.ALL), cabinet_router), group=-2)
+    app.add_handler(MessageHandler(filters.ChatType.PRIVATE & filters.REPLY & ~filters.COMMAND, handle_worker_followup), group=-3)
     app.add_handler(CallbackQueryHandler(cab_callback, pattern="^cab_"))
     app.add_handler(MessageHandler(filters.TEXT & filters.Regex("Мій кабінет"), my_cabinet))
     app.add_handler(MessageHandler(filters.TEXT & filters.Regex("Кабінет тімліда"), admin_cabinet))
