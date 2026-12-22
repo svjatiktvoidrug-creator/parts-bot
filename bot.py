@@ -30,7 +30,7 @@ APPROVAL_THREADS = {
 STATUS_PENDING = "⏳ Статус: Очікує відповіді"
 STATUS_DONE = "✅ Статус: Опрацьовано"
 APPROVAL_TEXT_LIMIT = 700
-MENU_TEXTS = ("Замовити запчастину", "Історія заміни запчастин", "Очікую запчастин", "Погодження ремонтів", "Очікування запчастин майстрів", "Мій кабінет", "Кабінет тімліда", "Телефони в роботі", "Передача на переклейку")
+MENU_TEXTS = ("Замовити запчастину", "Історія заміни запчастин", "Очікую запчастин", "Погодження ремонтів", "Очікування запчастин майстрів", "Мій кабінет", "Кабінет тімліда", "Телефони в роботі", "Передача на переклейку", "Проставлення майстра")
 REGLUE_NAME = "Переклейка"
 # Артикули переклейки по моделях: {"iphone_15": "123456", ...}. Поки порожньо.
 REGLUE_ARTICLES = {
@@ -708,7 +708,7 @@ def get_main_menu(user_id=None):
         [KeyboardButton("📊 Мій кабінет")],
     ]
     if user_id and is_admin(user_id):
-        buttons.append([KeyboardButton("👑 Кабінет тімліда")])
+        buttons.insert(0, [KeyboardButton("📥 Проставлення майстра"), KeyboardButton("👑 Кабінет тімліда")])
     return ReplyKeyboardMarkup(buttons, resize_keyboard=True)
 
 
@@ -1291,7 +1291,7 @@ async def read_approval_sticker(bot, file_id):
     result["imeis"] = [n for n, _ in sorted(valid.items(), key=lambda kv: -kv[1])][:2]
     result["bad_imeis"] = [n for n in bad if n not in valid][:2]
     if devices:
-        result["device"] = max(set(devices), key=devices.count)
+        result["device"] = clean_model(max(set(devices), key=devices.count))
     return result
 
 
@@ -1757,11 +1757,21 @@ async def no_stock(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "entry_id": f"{user_id}_{query.message.message_id}"
     })
 
+    linked, foreign = [], []
+    try:
+        linked, foreign = register_wait(context, user_id, caption)
+        if foreign:
+            users = context.bot_data.get("users", {})
+            await notify_admins(context, "⚠️ Запчастини немає, але телефон записаний за іншим майстром:\n" + "\n".join(
+                f"{esc(p['model'])} <code>{esc(p['imei'])}</code> - {esc(users.get(p['uid'], '?'))} (замовляв {esc(users.get(str(user_id), '?'))})" for p in foreign))
+    except Exception as e:
+        logger.error(f"register_wait error: {e}")
+
     # Notify worker
     try:
         await context.bot.send_message(
             chat_id=user_id,
-            text="⏳ Запчастини немає на складі. Ваше замовлення очікує надходження.",
+            text="⏳ Запчастини немає на складі. Ваше замовлення очікує надходження." + ("\nТелефон додано в «📊 Мій кабінет» → «Очікую запчастини»." if linked else ""),
             reply_to_message_id=worker_msg_for(context, query.message.message_id),
             allow_sending_without_reply=True,
         )
@@ -2068,6 +2078,43 @@ def cab_master_text(context, uid):
     return "\n".join(lines)
 
 
+def cab_change_text(context, uid, kind, old, new):
+    data = cab_month(context)
+    plan = data["plan"].get(uid, {}).get(kind)
+    money = kind == "gross"
+    def f(x):
+        return f"${round(x):,}" if money else f"{round(x):,}"
+    diff = new - old
+    sign = "+" if diff >= 0 else "-"
+    title = "💵 <b>Валовий</b>" if money else "🔧 <b>Кількість</b>"
+    lines = ["📊 <b>Оновлення кабінету</b>", "", f"{title}: {f(old)} → {f(new)} ({sign}{f(abs(diff))})"]
+    if plan:
+        lines += [f"План: {f(new)}/{f(plan)}", cab_percent_bar(new, plan)]
+        fl = forecast_line(new, plan, cab_now(), money)
+        if fl:
+            lines.append(fl)
+    else:
+        lines.append("План не виставлено")
+    lines += ["", "Повна картина - «📊 Мій кабінет»."]
+    return "\n".join(lines)
+
+
+async def notify_cab_changes(context, kind, changes, admin_chat):
+    sent = failed = 0
+    for uid, (old, new) in changes.items():
+        try:
+            await context.bot.send_message(chat_id=int(uid), text=cab_change_text(context, uid, kind, old, new), parse_mode="HTML")
+            sent += 1
+        except Exception as e:
+            failed += 1
+            logger.error(f"Cabinet notify to {uid} failed: {e}")
+        await asyncio.sleep(0.05)
+    try:
+        await context.bot.send_message(chat_id=admin_chat, text=f"🔔 Сповіщення про оновлення надіслано: {sent}" + (f" (не вдалося доставити: {failed})" if failed else ""))
+    except Exception as e:
+        logger.error(f"Cabinet notify summary failed: {e}")
+
+
 def cab_team_text(context, mode=None):
     users = context.bot_data.get("users", {})
     data = cab_month(context)
@@ -2160,7 +2207,11 @@ async def my_cabinet(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if uid not in context.bot_data.get("users", {}):
         await update.message.reply_text("⚠️ Спочатку введіть /start")
         return
-    await update.message.reply_text(cab_master_text(context, uid), parse_mode="HTML")
+    await update.message.reply_text(cab_master_text(context, uid), parse_mode="HTML", reply_markup=cabinet_kb(context, uid))
+
+
+def cabinet_kb(context, uid):
+    return InlineKeyboardMarkup([[InlineKeyboardButton(f"⏳ Очікую запчастини ({wait_count(context, uid)})", callback_data="ph_wait_c")]])
 
 
 async def admin_cabinet(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -2285,10 +2336,19 @@ async def cab_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await _safe_edit(query, "Нічого підтверджувати.", cab_back_keyboard())
             return
         data = cab_month(context)
-        data[pend["kind"]].update(pend["rows"])
-        data[f"{pend['kind']}_date"] = cab_now().strftime("%d.%m %H:%M")
+        kind = pend["kind"]
+        changes = {}
+        for u_id, new in pend["rows"].items():
+            old = data[kind].get(u_id, 0)
+            if u_id in context.bot_data.get("users", {}) and abs((new or 0) - (old or 0)) > 1e-9:
+                changes[u_id] = (old or 0, new or 0)
+        data[kind].update(pend["rows"])
+        data[f"{kind}_date"] = cab_now().strftime("%d.%m %H:%M")
         context.user_data.pop("cab", None)
-        await _safe_edit(query, f"✅ Записано: {len(pend['rows'])} майстрів.", cab_back_keyboard())
+        note = f"\n🔔 Надсилаю сповіщення майстрам, у яких змінилось: {len(changes)}" if changes else "\nЗмін відносно попередніх цифр немає, сповіщення не потрібні."
+        await _safe_edit(query, f"✅ Записано: {len(pend['rows'])} майстрів.{note}", cab_back_keyboard())
+        if changes:
+            context.application.create_task(notify_cab_changes(context, kind, changes, query.message.chat_id))
     elif d == "cab_masters":
         await _safe_edit(query, "🧑‍🔧 Оберіть майстра:", cab_masters_keyboard(context))
     elif d.startswith("cab_mm_"):
@@ -2468,7 +2528,7 @@ LONG_DAYS = 4
 CRIT_DAYS = 8
 IMEI_ROW_RE = re.compile(r"^\s*[^\W\d_]{0,2}(\d{15})[^\W\d_]{0,2}\.?\s*$")
 IMEI_SUSPECT_RE = re.compile(r"^\s*[^\W\d_]{0,2}(\d{13,14})[^\W\d_]{0,2}\.?\s*$")
-PHONE_CB_RE = r"^cab_(assign|asm_|asgok|phs|pm_|rgall|ret|rm_|rt_|rok|rall|search|stock|stkok|bad|bo_|adm|at_|pe_|pf_|pd_|pdy_|el_)"
+PHONE_CB_RE = r"^cab_(assign|asm_|asgok|phs|pm_|rgall|ret|rm_|rt_|rok|rall|search|stock|stkok|bad|bo_|adm|at_|pe_|pf_|pd_|pdy_|el_|pr_|pw_|wall|man)"
 
 
 def is_admin(uid):
@@ -2485,6 +2545,13 @@ def phones_db(context):
 
 def archive_db(context):
     return context.bot_data.setdefault("phones_archive", [])
+
+
+REPAIR_NOTE_RE = re.compile(r"\s*\(?\s*ремонт(?:\s*№?\s*\d+)?\s*\)?", re.I)
+
+
+def clean_model(m):
+    return re.sub(r"\s{2,}", " ", REPAIR_NOTE_RE.sub(" ", m or "")).strip(" -,;:")
 
 
 def digits_of(s):
@@ -2514,7 +2581,37 @@ def new_phone(imei, model, uid, status="work", flag=False, note="простав�
     return p
 
 
+def log_stage(context, p, kind, sec):
+    log = context.bot_data.setdefault("stage_log", [])
+    log.append({"uid": p["uid"], "kind": kind, "sec": int(max(0, sec)), "ts": time.time()})
+    del log[:-6000]
+
+
+def end_reglue(context, p, now):
+    sec = now - p["stage_ts"]
+    p["acc_reglue"] = p.get("acc_reglue", 0) + sec
+    log_stage(context, p, "reglue", sec)
+
+
+def end_wait(context, p, now):
+    w = p.pop("wait", None)
+    if not w:
+        return 0
+    sec = now - w["ts"]
+    p["acc_wait"] = p.get("acc_wait", 0) + sec
+    log_stage(context, p, "wait", sec)
+    return sec
+
+
 def archive_phone(context, p, reason):
+    now = time.time()
+    if p.get("status") == "reglue":
+        end_reglue(context, p, now)
+    if p.get("wait"):
+        end_wait(context, p, now)
+    total = now - p["start_ts"]
+    log_stage(context, p, "total", total)
+    log_stage(context, p, "hands", total - p.get("acc_reglue", 0) - p.get("acc_wait", 0))
     add_history(p, reason)
     arch = archive_db(context)
     arch.append(dict(p, done_ts=time.time()))
@@ -2523,55 +2620,259 @@ def archive_phone(context, p, reason):
 
 def phone_block(p, now, users=None):
     work_s, stage_s = now - p["start_ts"], now - p["stage_ts"]
-    lines = [f"📱 <b>{esc(p.get('model') or 'модель не розпізнана')}</b>", f"IMEI: <code>{esc(p['imei'])}</code>"]
+    lines = [f"📱 <b>{esc(clean_model(p.get('model')) or 'модель не розпізнана')}</b>", f"IMEI: <code>{esc(p['imei'])}</code>"]
     if users is not None:
         lines.append(f"👤 {esc(users.get(p['uid'], '?'))}")
+    waiting = bool(p.get("wait"))
     if p["status"] == "work":
         t = f"⏱ в роботі: {fmt_dur(work_s)}"
     else:
         t = f"🔁 на переклейці: {fmt_dur(stage_s)} · всього в роботі {fmt_dur(work_s)}"
-    if stage_s > LONG_DAYS * 86400:
+    if stage_s > LONG_DAYS * 86400 and not (p["status"] == "work" and waiting):
         t += " ⚠️ довго"
     if work_s > CRIT_DAYS * 86400:
         t += " 🔴"
     if p.get("flag"):
         t += " ❗ перевірте IMEI"
     lines.append(t)
+    if waiting:
+        w = p["wait"]
+        t2 = f"⏳ чекає запчастину: {fmt_dur(now - w['ts'])}"
+        if wait_long(p, now):
+            t2 += " ⚠️ довго"
+        lines.append(t2)
+        if w.get("part"):
+            lines.append(f"🔩 {esc(w['part'])}")
     return "\n".join(lines)
 
 
 def master_phones(context, uid, status=None):
-    res = [p for p in phones_db(context).values() if p["uid"] == str(uid) and (status is None or p["status"] == status)]
+    """status: None = всі; "work" = в роботі (без тих, що чекають запчастину); "workall" = status work разом з очікуючими;
+    "reglue" = на переклейці; "wait" = очікує запчастину (незалежно від статусу)."""
+    res = []
+    for p in phones_db(context).values():
+        if p["uid"] != str(uid):
+            continue
+        if status is None:
+            ok = True
+        elif status == "work":
+            ok = p["status"] == "work" and not p.get("wait")
+        elif status == "workall":
+            ok = p["status"] == "work"
+        elif status == "wait":
+            ok = bool(p.get("wait"))
+        else:
+            ok = p["status"] == status
+        if ok:
+            res.append(p)
     return sorted(res, key=lambda p: p["start_ts"])
 
 
 def is_long(p, now):
+    if p["status"] == "work" and p.get("wait"):
+        return False
     return now - p["stage_ts"] > LONG_DAYS * 86400
+
+
+def wait_long(p, now):
+    return bool(p.get("wait")) and now - p["wait"]["ts"] > LONG_DAYS * 86400
 
 
 def master_counts(context, uid, now):
     mine = master_phones(context, uid)
-    return (sum(1 for p in mine if p["status"] == "work"), sum(1 for p in mine if p["status"] == "reglue"),
-            sum(1 for p in mine if is_long(p, now)))
+    return (sum(1 for p in mine if p["status"] == "work" and not p.get("wait")), sum(1 for p in mine if p["status"] == "reglue"),
+            sum(1 for p in mine if is_long(p, now) or wait_long(p, now)))
+
+
+def wait_count(context, uid):
+    return len(master_phones(context, uid, "wait"))
+
+
+def parse_order_caption(caption):
+    imeis, model, parts, in_parts = [], "", [], False
+    for line in (caption or "").split("\n"):
+        st = line.strip()
+        if not st:
+            continue
+        if "Потрібно замовити" in st:
+            in_parts = True
+            continue
+        if in_parts:
+            m = re.match(r"^\d[\uFE0F\u20E3]*\s*(.+)$", st)
+            if m and not st.startswith("⚠️"):
+                parts.append(re.split(r"\s+-\s+", m.group(1))[0].strip())
+        elif "Імей" in st:
+            m = re.search(IMEI_TOKEN_RE, st.split(":", 1)[-1].strip())
+            if m:
+                imeis.append(m.group(0))
+        elif st.startswith("📱 Модель:"):
+            model = st.split(":", 1)[-1].strip()
+    part = ", ".join(x for x in parts if x)
+    return imeis, model, (part[:160] + "…") if len(part) > 160 else part
+
+
+def register_wait(context, user_id, caption):
+    uid = str(user_id)
+    imeis, model, part = parse_order_caption(caption)
+    db = phones_db(context)
+    linked, foreign = [], []
+    for raw in imeis:
+        dg = digits_of(raw)
+        if len(dg) != 15:
+            continue
+        p = db.get(dg)
+        if p and p["uid"] != uid:
+            foreign.append(p)
+            continue
+        if not p:
+            p = new_phone(raw, model, uid, "work", not luhn_ok(dg), "додано із замовлення запчастини")
+            db[dg] = p
+        if not p.get("wait"):
+            p["wait"] = {"part": part, "ts": time.time()}
+            add_history(p, "очікує запчастину" + (f": {part[:80]}" if part else ""))
+        linked.append(p)
+    return linked, foreign
+
+
+def work_screen(context, uid):
+    now = time.time()
+    work, rg = master_phones(context, uid, "work"), master_phones(context, uid, "reglue")
+    parts = [f"📱 <b>Телефони в роботі ({len(work)})</b>"] + ([phone_block(p, now) for p in work] or ["— немає"])
+    rows = [[InlineKeyboardButton(f"🔁 Телефони на переклейці ({len(rg)})", callback_data="ph_rg")]]
+    wc = wait_count(context, uid)
+    rows.append([InlineKeyboardButton(f"⏳ Очікують запчастини ({wc})", callback_data="ph_wait_w")])
+    if master_phones(context, uid, "workall"):
+        rows.append([InlineKeyboardButton("➡️ Передача на переклейку", callback_data="ph_pick")])
+    return "\n\n".join(parts), InlineKeyboardMarkup(rows)
+
+
+def wait_screen(context, uid, sel, origin):
+    now = time.time()
+    items = master_phones(context, uid, "wait")
+    lines = [f"⏳ <b>Очікую запчастини ({len(items)})</b>", ""]
+    for p in items[:40]:
+        w = p["wait"]
+        lines.append(f"• {esc(p['model'] or 'без моделі')} …{p['digits'][-6:]}" + (f" - {esc(w['part'])}" if w.get("part") else "")
+                     + f" - ⏳ {fmt_dur(now - w['ts'])}" + (" ⚠️" if wait_long(p, now) else "")
+                     + (" · 🔁 на переклейці" if p["status"] == "reglue" else ""))
+    if not items:
+        lines.append("— немає")
+    else:
+        lines += ["", "Відмітьте телефони, для яких отримали запчастину, і натисніть «Отримано»:"]
+    rows = []
+    for p in items[:40]:
+        mark = "✅" if p["digits"] in sel else "⬜"
+        rows.append([InlineKeyboardButton(f"{mark} {(p['model'] or 'без моделі')[:26]} · …{p['digits'][-6:]}", callback_data=f"ph_wt_{p['digits']}")])
+    if items:
+        rows.append([InlineKeyboardButton(f"✅ Отримано запчастину ({len(sel)})", callback_data="ph_wgo")])
+    rows.append([InlineKeyboardButton("⬅️ Назад", callback_data="ph_cab" if origin == "c" else "ph_back")])
+    return "\n".join(lines)[:4000], InlineKeyboardMarkup(rows)
 
 
 async def my_phones(update: Update, context: ContextTypes.DEFAULT_TYPE):
     uid = str(update.effective_user.id)
-    users = context.bot_data.get("users", {})
-    if uid not in users:
+    if uid not in context.bot_data.get("users", {}):
         await update.message.reply_text("⚠️ Спочатку введіть /start")
         return
-    now = time.time()
-    work, rg = master_phones(context, uid, "work"), master_phones(context, uid, "reglue")
-    if not work and not rg:
-        await update.message.reply_text("📱 У вас зараз немає телефонів в роботі.")
+    text, kb = work_screen(context, uid)
+    chunks = split_chunks(text)
+    for i, ch in enumerate(chunks):
+        await update.message.reply_text(ch, parse_mode="HTML", reply_markup=kb if i == len(chunks) - 1 else None)
+
+
+async def _ph_show(query, context, text, kb):
+    chunks = split_chunks(text)
+    if len(chunks) == 1:
+        await _safe_edit(query, chunks[0], kb)
         return
-    parts = [f"📱 <b>Телефони в роботі ({len(work)})</b>"]
-    parts += [phone_block(p, now) for p in work] or ["— немає"]
-    parts += [f"🔁 <b>Телефони на переклейці ({len(rg)})</b>"]
-    parts += [phone_block(p, now) for p in rg] or ["— немає"]
-    for ch in split_chunks("\n\n".join(parts)):
-        await update.message.reply_text(ch, parse_mode="HTML")
+    for i, ch in enumerate(chunks):
+        await context.bot.send_message(chat_id=query.message.chat_id, text=ch, parse_mode="HTML", reply_markup=kb if i == len(chunks) - 1 else None)
+
+
+def pick_keyboard(context, uid, sel):
+    rows = []
+    for p in master_phones(context, uid, "workall")[:60]:
+        mark = "✅" if p["digits"] in sel else "⬜"
+        rows.append([InlineKeyboardButton(f"{mark} {(p['model'] or 'без моделі')[:24]} · …{p['digits'][-6:]}" + (" ⏳" if p.get("wait") else ""), callback_data=f"ph_t_{p['digits']}")])
+    rows.append([InlineKeyboardButton(f"🔁 Передати на переклейку ({len(sel)})", callback_data="ph_go")])
+    rows.append([InlineKeyboardButton("⬅️ Назад", callback_data="ph_back")])
+    return InlineKeyboardMarkup(rows)
+
+
+async def phone_master_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    uid = str(query.from_user.id)
+    if uid not in context.bot_data.get("users", {}):
+        await query.answer("Спочатку введіть /start", show_alert=True)
+        return
+    await query.answer()
+    d = query.data
+    now = time.time()
+    if d == "ph_back":
+        context.user_data.pop("ph_sel", None)
+        text, kb = work_screen(context, uid)
+        await _ph_show(query, context, text, kb)
+    elif d == "ph_rg":
+        rg = master_phones(context, uid, "reglue")
+        text = f"🔁 <b>Телефони на переклейці ({len(rg)})</b>\n\n" + ("\n\n".join(phone_block(p, now) for p in rg) if rg else "— немає")
+        await _ph_show(query, context, text, InlineKeyboardMarkup([[InlineKeyboardButton("⬅️ До телефонів в роботі", callback_data="ph_back")]]))
+    elif d == "ph_rman":
+        context.user_data["rg"] = {"media": [], "seq": 0}
+        await context.bot.send_message(chat_id=query.message.chat_id, parse_mode="HTML", reply_markup=rg_cancel_kb(),
+                                       text="✍️ Напишіть IMEI і модель, по одному телефону в рядку, наприклад:\n<code>351372771512678 17 Pro Max 256 Cosmic Orange used</code>")
+    elif d == "ph_cab":
+        context.user_data.pop("ph_wsel", None)
+        await _safe_edit(query, cab_master_text(context, uid), cabinet_kb(context, uid))
+    elif d in ("ph_wait_w", "ph_wait_c") or d.startswith("ph_wt_"):
+        if d in ("ph_wait_w", "ph_wait_c"):
+            context.user_data["ph_wo"] = d[-1]
+            context.user_data["ph_wsel"] = set()
+        sel = context.user_data.setdefault("ph_wsel", set())
+        if d.startswith("ph_wt_"):
+            sel ^= {d[len("ph_wt_"):]}
+        text, kb = wait_screen(context, uid, sel, context.user_data.get("ph_wo", "w"))
+        await _safe_edit(query, text, kb)
+    elif d == "ph_wgo":
+        sel = context.user_data.get("ph_wsel", set())
+        chosen = [p for p in master_phones(context, uid, "wait") if p["digits"] in sel]
+        if not chosen:
+            await query.answer("Нічого не вибрано", show_alert=True)
+            return
+        lines = []
+        for p in chosen:
+            waited = end_wait(context, p, now)
+            add_history(p, f"отримано запчастину (чекав {fmt_dur(waited)})")
+            lines.append(f"📱 {esc(p['model'] or '-')} <code>{esc(p['imei'])}</code> - чекав {fmt_dur(waited)}" + (" · на переклейці" if p["status"] == "reglue" else " · знову в роботі"))
+        context.user_data.pop("ph_wsel", None)
+        text = f"✅ <b>Отримано запчастину: {len(chosen)}</b>\n\n" + "\n".join(lines)
+        await _ph_show(query, context, text, InlineKeyboardMarkup([[InlineKeyboardButton("⬅️ Назад", callback_data="ph_cab" if context.user_data.get("ph_wo") == "c" else "ph_back")]]))
+    elif d == "ph_pick" or d.startswith("ph_t_"):
+        sel = context.user_data.setdefault("ph_sel", set())
+        if d.startswith("ph_t_"):
+            sel ^= {d[len("ph_t_"):]}
+        if not master_phones(context, uid, "workall"):
+            await _safe_edit(query, "📱 У вас немає телефонів в роботі.", None)
+            return
+        await _safe_edit(query, "➡️ <b>Передача на переклейку</b>\nВідмітьте телефони, які передаєте, і натисніть «Передати»:", pick_keyboard(context, uid, sel))
+    elif d == "ph_go":
+        sel = context.user_data.get("ph_sel", set())
+        chosen = [p for p in master_phones(context, uid, "workall") if p["digits"] in sel]
+        if not chosen:
+            await query.answer("Нічого не вибрано", show_alert=True)
+            return
+        for p in chosen:
+            p["status"], p["stage_ts"] = "reglue", now
+            add_history(p, "передано на переклейку (зі списку)")
+        context.user_data.pop("ph_sel", None)
+        text = f"✅ <b>Передано на переклейку: {len(chosen)}</b>\n\n" + "\n".join(f"📱 {esc(p['model'] or '-')} <code>{esc(p['imei'])}</code>" for p in chosen)
+        await _ph_show(query, context, text, InlineKeyboardMarkup([[InlineKeyboardButton("⬅️ До телефонів в роботі", callback_data="ph_back")]]))
+
+
+async def assign_menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not is_admin(update.effective_user.id):
+        return
+    context.user_data.pop("cab", None)
+    await update.message.reply_text("📥 <b>Проставлення майстра</b>\nОберіть майстра:", parse_mode="HTML", reply_markup=masters_kb(context, "cab_asm_"))
 
 
 async def read_many(bot, file_ids):
@@ -2585,7 +2886,24 @@ async def read_many(bot, file_ids):
 
 def info_to_row(info):
     imeis = info["imeis"] or info["bad_imeis"]
-    return {"imei": imeis[0] if imeis else None, "model": info["device"], "bad": (not info["imeis"]) and bool(info["bad_imeis"])}
+    return {"imei": imeis[0] if imeis else None, "model": clean_model(info["device"]), "bad": (not info["imeis"]) and bool(info["bad_imeis"])}
+
+
+def parse_manual(text):
+    """Рядки виду «IMEI модель» (або «модель IMEI»). Повертає (rows, errors)."""
+    rows, errors = [], []
+    for line in (text or "").splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        m = re.search(IMEI_TOKEN_RE, line)
+        if not m:
+            errors.append(line[:40])
+            continue
+        tok = m.group(0)
+        model = clean_model(line[:m.start()] + " " + line[m.end():])
+        rows.append({"imei": tok, "model": model, "bad": not luhn_ok(digits_of(tok))})
+    return rows, errors
 
 
 def schedule_debounce(context, holder, handler):
@@ -2631,9 +2949,11 @@ async def reglue_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     context.user_data["rg"] = {"media": [], "seq": 0}
     await update.message.reply_text(
-        "🔁 Передача екрану на переклейку\n\n📸 Надішліть фото стікера телефона (можна кілька, до 10, одним альбомом).",
+        "🔁 Передача екрану на переклейку\n\n📸 Надішліть фото стікера телефона (можна кілька, до 10, одним альбомом).\n"
+        "Або просто напишіть IMEI і модель текстом.",
         reply_markup=rg_cancel_kb(),
     )
+    await update.message.reply_text("Не виходить сфотографувати?", reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("✍️ Ввести вручну", callback_data="ph_rman")]]))
 
 
 async def phone_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -2655,15 +2975,21 @@ async def phone_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
         async def finish():
             await _reglue_finish(update, context, rg)
         schedule_debounce(context, rg, finish)
+    elif text:
+        rows, errors = parse_manual(text)
+        if not rows:
+            await msg.reply_text("⚠️ Не знайшов IMEI (15 цифр). Напишіть так: 351372771512678 17 Pro Max 256 Cosmic Orange used", reply_markup=rg_cancel_kb())
+        else:
+            context.user_data.pop("rg", None)
+            await _reglue_apply(msg, context, str(update.effective_user.id), rows, 0, errors)
     else:
-        await msg.reply_text("⚠️ Надішліть фото стікера.", reply_markup=rg_cancel_kb())
+        await msg.reply_text("⚠️ Надішліть фото стікера або напишіть IMEI текстом.", reply_markup=rg_cancel_kb())
     raise ApplicationHandlerStop
 
 
 async def _reglue_finish(update, context, rg):
     msg = update.message
     uid = str(update.effective_user.id)
-    users = context.bot_data.get("users", {})
     items = sorted(rg["media"])[:10]
     context.user_data.pop("rg", None)
     wait = await msg.reply_text("⏳ Читаю стікери...")
@@ -2672,14 +2998,21 @@ async def _reglue_finish(update, context, rg):
         await wait.delete()
     except Exception:
         pass
-    db = phones_db(context)
-    lines, unknown_added = [], []
-    seen = set()
+    rows, unread = [], 0
     for info in infos:
         row = info_to_row(info)
-        if not row["imei"]:
-            lines.append("❓ Стікер не розпізнано - надішліть це фото ще раз окремо")
-            continue
+        if row["imei"]:
+            rows.append(row)
+        else:
+            unread += 1
+    await _reglue_apply(msg, context, uid, rows, unread, [])
+
+
+async def _reglue_apply(msg, context, uid, rows, unread, errors):
+    users = context.bot_data.get("users", {})
+    db = phones_db(context)
+    lines, unknown_added, seen = [], [], set()
+    for row in rows:
         dg = digits_of(row["imei"])
         if dg in seen:
             continue
@@ -2688,17 +3021,23 @@ async def _reglue_finish(update, context, rg):
         if p and p["uid"] != uid:
             lines.append(f"⚠️ {esc(row['imei'])} записаний за {esc(users.get(p['uid'], '?'))} - зверніться до тімліда")
         elif p and p["status"] == "reglue":
-            lines.append(f"ℹ️ {esc(p['model'])} {esc(row['imei'])} вже на переклейці")
+            lines.append(f"ℹ️ {esc(clean_model(p['model']))} {esc(row['imei'])} вже на переклейці")
         elif p:
             p["status"], p["stage_ts"] = "reglue", time.time()
             add_history(p, "передано на переклейку")
-            lines.append(f"✅ {esc(p['model'])} <code>{esc(p['imei'])}</code> - на переклейці")
+            lines.append(f"✅ {esc(clean_model(p['model']))} <code>{esc(p['imei'])}</code> - на переклейці")
         else:
             p = new_phone(row["imei"], row["model"], uid, "reglue", row["bad"], "додано майстром і передано на переклейку")
             db[dg] = p
             unknown_added.append(p)
             lines.append(f"✅ {esc(p['model'])} <code>{esc(p['imei'])}</code> - на переклейці (не було у вашому списку, додано)")
+    if unread:
+        lines.append(f"❓ Не розпізнано фото: {unread}")
+    for e in errors:
+        lines.append(f"⚠️ Не знайшов IMEI в рядку: {esc(e)}")
     await msg.reply_text("🔁 <b>Передача на переклейку</b>\n\n" + "\n".join(lines or ["Нічого не передано."]), parse_mode="HTML", reply_markup=get_main_menu(uid))
+    if unread or errors:
+        await msg.reply_text("Додати телефон вручну?", reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("✍️ Ввести вручну", callback_data="ph_rman")]]))
     if unknown_added:
         await notify_admins(context, f"ℹ️ {esc(users.get(uid, '?'))} передав на переклейку телефони, яких не було в списку:\n" + "\n".join(f"{esc(p['model'])} <code>{esc(p['imei'])}</code>" for p in unknown_added))
 
@@ -2798,8 +3137,7 @@ def apply_stock(context, report, missing):
 def cab_home_keyboard(uid=None):
     rows = [
         [InlineKeyboardButton("👥 Команда", callback_data="cab_team")],
-        [InlineKeyboardButton("📥 Проставлення ремонтів", callback_data="cab_assign"),
-         InlineKeyboardButton("📱 Телефони у майстрів", callback_data="cab_phs")],
+        [InlineKeyboardButton("📱 Телефони у майстрів", callback_data="cab_phs")],
         [InlineKeyboardButton("↩️ Повернення з переклейки", callback_data="cab_ret"),
          InlineKeyboardButton("🔎 Пошук по IMEI", callback_data="cab_search")],
         [InlineKeyboardButton("📄 Залишки складу", callback_data="cab_stock")],
@@ -2829,17 +3167,18 @@ def overview_text(context):
     users = context.bot_data.get("users", {})
     now = time.time()
     lines = ["📱 <b>Телефони у майстрів</b>", ""]
-    tw = tr = tl = 0
+    tw = tr = tl = tk = 0
     for uid, name in sorted(users.items(), key=lambda kv: norm_name(kv[1])):
         w, r, lg = master_counts(context, uid, now)
-        if w + r == 0:
+        k = wait_count(context, uid)
+        if w + r + k == 0:
             continue
-        tw, tr, tl = tw + w, tr + r, tl + lg
-        lines.append(f"{esc(name)} - 🔧 {w} · 🔁 {r}" + (f" · ⚠️ {lg}" if lg else ""))
-    if tw + tr == 0:
+        tw, tr, tl, tk = tw + w, tr + r, tl + lg, tk + k
+        lines.append(f"{esc(name)} - 🔧 {w} · 🔁 {r} · ⏳ {k}" + (f" · ⚠️ {lg}" if lg else ""))
+    if tw + tr + tk == 0:
         lines.append("Зараз жодного телефона не проставлено.")
     else:
-        lines += ["", f"<b>Разом:</b> 🔧 {tw} · 🔁 {tr}" + (f" · ⚠️ {tl} довго" if tl else "")]
+        lines += ["", f"<b>Разом:</b> 🔧 {tw} · 🔁 {tr} · ⏳ {tk}" + (f" · ⚠️ {tl} довго" if tl else "")]
     last = context.bot_data.get("last_stock")
     lines += ["", f"📄 Залишки завантажено: {last['date']}" if last else "📄 Залишки ще не завантажувались"]
     return "\n".join(lines)
@@ -2893,11 +3232,20 @@ async def cab_phone_callback(update: Update, context: ContextTypes.DEFAULT_TYPE)
     back = InlineKeyboardMarkup([[InlineKeyboardButton("⬅️ Назад", callback_data="cab_home")]])
 
     if d == "cab_assign":
-        await _safe_edit(query, "📥 <b>Проставлення ремонтів</b>\nОберіть майстра:", masters_kb(context, "cab_asm_"))
+        await _safe_edit(query, "📥 <b>Проставлення майстра</b>\nОберіть майстра:", masters_kb(context, "cab_asm_"))
     elif d.startswith("cab_asm_"):
         uid = d[len("cab_asm_"):]
         context.user_data["cab"] = {"stage": "assign", "uid": uid, "media": [], "seq": 0}
-        await _safe_edit(query, f"📸 Надішліть до 10 фото стікерів для <b>{esc(users.get(uid, '?'))}</b> (можна одним альбомом).", back)
+        await _safe_edit(query, f"📸 Надішліть до 10 фото стікерів для <b>{esc(users.get(uid, '?'))}</b> (можна одним альбомом) або додайте телефон вручну.",
+                         InlineKeyboardMarkup([[InlineKeyboardButton("✍️ Додати вручну", callback_data="cab_man")], [InlineKeyboardButton("⬅️ Назад", callback_data="cab_home")]]))
+    elif d == "cab_man":
+        cab = context.user_data.get("cab")
+        if not cab or "uid" not in cab or cab.get("stage") not in ("assign", "assign_manual"):
+            await _safe_edit(query, "Спочатку оберіть майстра («📥 Проставлення майстра»).", back)
+            return
+        cab["stage"] = "assign_manual"
+        await context.bot.send_message(chat_id=query.message.chat_id, parse_mode="HTML",
+                                       text=f"✍️ Напишіть IMEI і модель для <b>{esc(users.get(cab['uid'], '?'))}</b>, по одному телефону в рядку, наприклад:\n<code>351372771512678 17 Pro Max 256 Cosmic Orange used</code>")
     elif d == "cab_asgok":
         cab = context.user_data.get("cab", {})
         rows, uid = cab.get("pending_assign"), cab.get("uid")
@@ -2932,9 +3280,10 @@ async def cab_phone_callback(update: Update, context: ContextTypes.DEFAULT_TYPE)
         rows = []
         for uid, name in sorted(users.items(), key=lambda kv: norm_name(kv[1])):
             w, r, lg = master_counts(context, uid, now)
-            if w + r:
-                rows.append([InlineKeyboardButton(f"{name} · 🔧{w} 🔁{r}" + (f" ⚠️{lg}" if lg else ""), callback_data=f"cab_pm_{uid}")])
-        rows.append([InlineKeyboardButton("🔁 Усі на переклейці", callback_data="cab_rgall")])
+            k = wait_count(context, uid)
+            if w + r + k:
+                rows.append([InlineKeyboardButton(f"{name} · 🔧{w} 🔁{r} ⏳{k}" + (f" ⚠️{lg}" if lg else ""), callback_data=f"cab_pm_{uid}")])
+        rows.append([InlineKeyboardButton("🔁 Усі на переклейці", callback_data="cab_rgall"), InlineKeyboardButton("⏳ Усі очікують", callback_data="cab_wall")])
         rows.append([InlineKeyboardButton("⬅️ Назад", callback_data="cab_home")])
         await _safe_edit(query, overview_text(context), InlineKeyboardMarkup(rows))
     elif d.startswith("cab_pm_") or d == "cab_rgall":
@@ -2944,16 +3293,44 @@ async def cab_phone_callback(update: Update, context: ContextTypes.DEFAULT_TYPE)
             blocks = [phone_block(p, now, users) for p in items]
         else:
             uid = d[len("cab_pm_"):]
-            items = master_phones(context, uid)
-            head = f"👤 <b>{esc(users.get(uid, '?'))}</b>"
+            items = master_phones(context, uid, "work")
+            n_rg = len(master_phones(context, uid, "reglue"))
+            n_wt = wait_count(context, uid)
+            head = f"👤 <b>{esc(users.get(uid, '?'))}</b>\n🔧 <b>В роботі ({len(items)})</b>"
             blocks = [phone_block(p, now) for p in items]
         text = head + "\n\n" + ("\n\n".join(blocks) if blocks else "Немає телефонів.")
         chunks = split_chunks(text)
         kb_rows = []
-        if items:
+        if d != "cab_rgall":
+            kb_rows.append([InlineKeyboardButton(f"🔁 На переклейці ({n_rg})", callback_data=f"cab_pr_{uid}"),
+                            InlineKeyboardButton(f"⏳ Очікує запчастини ({n_wt})", callback_data=f"cab_pw_{uid}")])
+        if items or (d != "cab_rgall" and (n_rg or n_wt)):
             kb_rows.append([InlineKeyboardButton("✏️ Редагувати дані", callback_data=f"cab_el_{'rg' if d == 'cab_rgall' else uid}_0")])
         kb_rows.append([InlineKeyboardButton("⬅️ Назад", callback_data="cab_phs")])
         kb = InlineKeyboardMarkup(kb_rows)
+        await _safe_edit(query, chunks[0], kb if len(chunks) == 1 else None)
+        for i, ch in enumerate(chunks[1:], 1):
+            await context.bot.send_message(chat_id=query.message.chat_id, text=ch, parse_mode="HTML", reply_markup=kb if i == len(chunks) - 1 else None)
+    elif d.startswith("cab_pw_") or d == "cab_wall":
+        if d == "cab_wall":
+            items = sorted([p for p in db.values() if p.get("wait")], key=lambda p: p["wait"]["ts"])
+            head, blocks, back_cb = f"⏳ <b>Усі, хто чекає запчастини ({len(items)})</b>", [phone_block(p, now, users) for p in items], "cab_phs"
+        else:
+            uid = d[len("cab_pw_"):]
+            items = master_phones(context, uid, "wait")
+            head, blocks, back_cb = f"👤 <b>{esc(users.get(uid, '?'))}</b>\n⏳ <b>Очікує запчастини ({len(items)})</b>", [phone_block(p, now) for p in items], f"cab_pm_{uid}"
+        text = head + "\n\n" + ("\n\n".join(blocks) if blocks else "Немає телефонів.")
+        chunks = split_chunks(text)
+        kb = InlineKeyboardMarkup([[InlineKeyboardButton("⬅️ Назад", callback_data=back_cb)]])
+        await _safe_edit(query, chunks[0], kb if len(chunks) == 1 else None)
+        for i, ch in enumerate(chunks[1:], 1):
+            await context.bot.send_message(chat_id=query.message.chat_id, text=ch, parse_mode="HTML", reply_markup=kb if i == len(chunks) - 1 else None)
+    elif d.startswith("cab_pr_"):
+        uid = d[len("cab_pr_"):]
+        items = master_phones(context, uid, "reglue")
+        text = f"👤 <b>{esc(users.get(uid, '?'))}</b>\n🔁 <b>На переклейці ({len(items)})</b>\n\n" + ("\n\n".join(phone_block(p, now) for p in items) if items else "Немає телефонів на переклейці.")
+        chunks = split_chunks(text)
+        kb = InlineKeyboardMarkup([[InlineKeyboardButton("⬅️ До майстра", callback_data=f"cab_pm_{uid}")]])
         await _safe_edit(query, chunks[0], kb if len(chunks) == 1 else None)
         for i, ch in enumerate(chunks[1:], 1):
             await context.bot.send_message(chat_id=query.message.chat_id, text=ch, parse_mode="HTML", reply_markup=kb if i == len(chunks) - 1 else None)
@@ -2980,6 +3357,7 @@ async def cab_phone_callback(update: Update, context: ContextTypes.DEFAULT_TYPE)
                 await query.answer("Нічого не вибрано", show_alert=True)
                 return
             for p in chosen:
+                end_reglue(context, p, now)
                 p["status"], p["stage_ts"] = "work", now
                 add_history(p, "повернуто з переклейки")
             context.user_data.pop("cab", None)
@@ -3116,15 +3494,69 @@ async def cab_phone_callback(update: Update, context: ContextTypes.DEFAULT_TYPE)
         await _safe_edit(query, "👮 <b>Адміни</b>\nНатисніть на майстра, щоб призначити або зняти (👮 = адмін).", InlineKeyboardMarkup(rows))
 
 
+def assign_merge(cab, rows):
+    pend = cab.setdefault("pending_assign", [])
+    seen = {digits_of(r["imei"]) for r in pend}
+    added = 0
+    for r in rows:
+        dg = digits_of(r["imei"])
+        if dg in seen:
+            continue
+        seen.add(dg)
+        pend.append(r)
+        added += 1
+    return added
+
+
+def assign_preview_text(context, cab):
+    users = context.bot_data.get("users", {})
+    db = phones_db(context)
+    lines = []
+    for r in cab.get("pending_assign", []):
+        dg = digits_of(r["imei"])
+        tag = ""
+        if db.get(dg) and db[dg]["uid"] != cab["uid"]:
+            tag = f" ⚠️ зараз у {esc(users.get(db[dg]['uid'], '?'))} - буде перепризначено"
+        if r["bad"]:
+            tag += " ❗ IMEI не проходить перевірку"
+        lines.append(f"✅ {esc(r['model'] or 'модель не розпізнана')} - <code>{esc(r['imei'])}</code>{tag}")
+    if cab.get("unread"):
+        lines.append(f"❓ Не розпізнано фото: {cab['unread']} (надішліть ще раз або додайте вручну)")
+    return f"📋 <b>Майстру {esc(users.get(cab['uid'], '?'))} ({len(cab.get('pending_assign', []))}):</b>\n\n" + "\n".join(lines)
+
+
+def assign_preview_kb(cab):
+    rows = []
+    if cab.get("pending_assign"):
+        rows.append([InlineKeyboardButton("✅ Підтвердити", callback_data="cab_asgok")])
+    rows.append([InlineKeyboardButton("✍️ Додати вручну", callback_data="cab_man")])
+    rows.append([InlineKeyboardButton("❌ Скасувати", callback_data="cab_home")])
+    return InlineKeyboardMarkup(rows)
+
+
 async def phones_router_step(update, context, cab):
     """Extra stages for cabinet_router: assign / search / upload_stock. Returns True if handled."""
     msg = update.message
     stage = cab.get("stage")
     users = context.bot_data.get("users", {})
     back = InlineKeyboardMarkup([[InlineKeyboardButton("⬅️ Назад", callback_data="cab_home")]])
+    if stage == "assign_manual":
+        rows, errors = parse_manual((msg.text or "").strip())
+        if not rows:
+            await msg.reply_text("⚠️ Не знайшов IMEI (15 цифр). Напишіть так: 351372771512678 17 Pro Max 256 Cosmic Orange used")
+            return True
+        added = assign_merge(cab, rows)
+        cab["unread"] = max(0, cab.get("unread", 0) - added)
+        cab["stage"] = "assign"
+        extra = "".join(f"\n⚠️ Не знайшов IMEI в рядку: {esc(e)}" for e in errors)
+        await msg.reply_text(assign_preview_text(context, cab) + extra, parse_mode="HTML", reply_markup=assign_preview_kb(cab))
+        return True
     if stage == "assign":
         if not msg.photo:
-            await msg.reply_text("⚠️ Надішліть фото стікерів.", reply_markup=back)
+            if msg.text and parse_manual(msg.text)[0]:
+                cab["stage"] = "assign_manual"
+                return await phones_router_step(update, context, cab)
+            await msg.reply_text("⚠️ Надішліть фото стікерів або натисніть «✍️ Додати вручну».", reply_markup=back)
             return True
         cab["media"].append((msg.message_id, msg.photo[-1].file_id))
 
@@ -3137,30 +3569,15 @@ async def phones_router_step(update, context, cab):
                 await wait.delete()
             except Exception:
                 pass
-            rows, lines, seen = [], [], set()
-            db = phones_db(context)
+            rows = []
             for info in infos:
                 r = info_to_row(info)
-                if not r["imei"]:
-                    lines.append("❓ Не розпізнано (надішліть це фото ще раз окремо)")
-                    continue
-                dg = digits_of(r["imei"])
-                if dg in seen:
-                    continue
-                seen.add(dg)
-                rows.append(r)
-                tag = ""
-                if db.get(dg) and db[dg]["uid"] != cab["uid"]:
-                    tag = f" ⚠️ зараз у {esc(users.get(db[dg]['uid'], '?'))} - буде перепризначено"
-                if r["bad"]:
-                    tag += " ❗ IMEI не проходить перевірку"
-                lines.append(f"✅ {esc(r['model'] or 'модель не розпізнана')} - <code>{esc(r['imei'])}</code>{tag}")
-            cab["pending_assign"] = rows
-            kb_rows = []
-            if rows:
-                kb_rows.append([InlineKeyboardButton("✅ Підтвердити", callback_data="cab_asgok")])
-            kb_rows.append([InlineKeyboardButton("❌ Скасувати", callback_data="cab_home")])
-            await msg.reply_text(f"📋 <b>Майстру {esc(users.get(cab['uid'], '?'))}:</b>\n\n" + "\n".join(lines), parse_mode="HTML", reply_markup=InlineKeyboardMarkup(kb_rows))
+                if r["imei"]:
+                    rows.append(r)
+                else:
+                    cab["unread"] = cab.get("unread", 0) + 1
+            assign_merge(cab, rows)
+            await msg.reply_text(assign_preview_text(context, cab), parse_mode="HTML", reply_markup=assign_preview_kb(cab))
         schedule_debounce(context, cab, finish)
         return True
     if stage == "edit_phone":
@@ -3248,15 +3665,15 @@ def forecast_line(fact, plan, now, money=False):
 def build_master_morning(context, uid):
     now = time.time()
     users = context.bot_data.get("users", {})
-    work, rg = master_phones(context, uid, "work"), master_phones(context, uid, "reglue")
-    if not work and not rg:
+    work, rg, wt = master_phones(context, uid, "work"), master_phones(context, uid, "reglue"), master_phones(context, uid, "wait")
+    if not work and not rg and not wt:
         return None
-    longs = [p for p in work + rg if is_long(p, now)]
+    longs = [p for p in master_phones(context, uid) if is_long(p, now) or wait_long(p, now)]
     parts = [f"☀️ <b>Доброго ранку, {esc(users.get(uid, ''))}!</b>", "",
-             f"🔧 В роботі: {len(work)} · 🔁 На переклейці: {len(rg)}" + (f" · ⚠️ довго: {len(longs)}" if longs else "")]
+             f"🔧 В роботі: {len(work)} · 🔁 На переклейці: {len(rg)} · ⏳ Очікує запчастини: {len(wt)}" + (f" · ⚠️ довго: {len(longs)}" if longs else "")]
     if longs:
         parts += ["", "⚠️ <b>Затримані (понад 4 дні на етапі):</b>"] + [phone_block(p, now) for p in longs]
-    parts += ["", "Повний список - кнопка «📱 Телефони в роботі»."]
+    parts += ["", "Повний список - кнопка «📱 Телефони в роботі», запчастини - «📊 Мій кабінет»."]
     return "\n".join(parts)
 
 
@@ -3269,16 +3686,17 @@ def build_admin_morning(context):
     last = context.bot_data.get("last_stock")
     if not last or last.get("day") != cab_now().strftime("%Y-%m-%d"):
         lines += ["⚠️ Залишки за сьогодні не завантажені - дані можуть бути неточними.", ""]
-    tw = tr = 0
+    tw = tr = tk = 0
     for uid, name in sorted(users.items(), key=lambda kv: norm_name(kv[1])):
         w, r, lg = master_counts(context, uid, now)
-        if w + r:
-            tw, tr = tw + w, tr + r
-            lines.append(f"{esc(name)} - 🔧 {w} · 🔁 {r}" + (f" · ⚠️ {lg}" if lg else ""))
-    if not tw + tr:
+        k = wait_count(context, uid)
+        if w + r + k:
+            tw, tr, tk = tw + w, tr + r, tk + k
+            lines.append(f"{esc(name)} - 🔧 {w} · 🔁 {r} · ⏳ {k}" + (f" · ⚠️ {lg}" if lg else ""))
+    if not tw + tr + tk:
         lines.append("Телефонів у роботі немає.")
     else:
-        lines += ["", f"<b>Разом:</b> 🔧 {tw} · 🔁 {tr}"]
+        lines += ["", f"<b>Разом:</b> 🔧 {tw} · 🔁 {tr} · ⏳ {tk}"]
     for status, title in (("work", "⚠️ Довго на руках (понад 4 дні)"), ("reglue", "⚠️ Довго на переклейці (понад 4 дні)")):
         items = sorted([p for p in db.values() if p["status"] == status and is_long(p, now)], key=lambda p: p["stage_ts"])
         if items:
@@ -3286,6 +3704,12 @@ def build_admin_morning(context):
             for p in items[:25]:
                 crit = " 🔴" if now - p["start_ts"] > CRIT_DAYS * 86400 else ""
                 lines.append(f"• {esc(users.get(p['uid'], '?'))}: {esc(p['model'])} <code>{esc(p['imei'])}</code> - {fmt_dur(now - p['stage_ts'])}{crit}")
+    items = sorted([p for p in db.values() if wait_long(p, now)], key=lambda p: p["wait"]["ts"])
+    if items:
+        lines += ["", "<b>⚠️ Довго чекають запчастини (понад 4 дні):</b>"]
+        for p in items[:25]:
+            part = f" - {esc(p['wait']['part'])}" if p["wait"].get("part") else ""
+            lines.append(f"• {esc(users.get(p['uid'], '?'))}: {esc(p['model'])} <code>{esc(p['imei'])}</code>{part} - ⏳ {fmt_dur(now - p['wait']['ts'])}")
     return "\n".join(lines)
 
 
@@ -3307,6 +3731,54 @@ async def send_morning(app):
                 await app.bot.send_message(chat_id=aid, text=ch, parse_mode="HTML")
         except Exception as e:
             logger.error(f"Morning admin failed: {e}")
+
+
+def stage_stats_text(context, days=7):
+    users = context.bot_data.get("users", {})
+    since = time.time() - days * 86400
+    rows = [r for r in context.bot_data.get("stage_log", []) if r["ts"] >= since]
+    names = (("hands", "🔧 на руках"), ("reglue", "🔁 переклейка"), ("wait", "⏳ запчастини"))
+
+    def fmt(sub):
+        out = []
+        for kind, label in names:
+            v = [r["sec"] for r in sub if r["kind"] == kind]
+            out.append(f"{label} {fmt_dur(sum(v) / len(v))} ({len(v)})" if v else f"{label} -")
+        return " · ".join(out)
+    if not rows:
+        return "⏱ <b>Середній час по етапах</b>\nДаних за тиждень поки немає: журнал накопичується, звіт наповниться згодом."
+    lines = ["⏱ <b>Середній час по етапах (за 7 днів)</b>", "<i>в дужках - скільки завершених етапів</i>", "", f"<b>Команда:</b> {fmt(rows)}"]
+    by = {}
+    for r in rows:
+        by.setdefault(r["uid"], []).append(r)
+    for uid, sub in sorted(by.items(), key=lambda kv: norm_name(users.get(kv[0], "?"))):
+        if any(r["kind"] in ("hands", "reglue", "wait") for r in sub):
+            lines.append(f"{esc(users.get(uid, '?'))}: {fmt(sub)}")
+    return "\n".join(lines)
+
+
+def build_master_evening(context, uid):
+    now = time.time()
+    longs = [p for p in master_phones(context, uid) if is_long(p, now) or wait_long(p, now)]
+    if not longs:
+        return None
+    return ("🌆 <b>Нагадування</b>\nЦі телефони стоять на одному етапі понад 4 дні:\n\n"
+            + "\n\n".join(phone_block(p, now) for p in longs)
+            + "\n\nЯкщо щось уже змінилось, відмітьте це в боті («Телефони в роботі», «Мій кабінет»).")
+
+
+async def send_evening(app):
+    class Ctx:
+        bot_data = app.bot_data
+    ctx = Ctx()
+    for uid in list(app.bot_data.get("users", {})):
+        text = build_master_evening(ctx, uid)
+        if text:
+            try:
+                for ch in split_chunks(text):
+                    await app.bot.send_message(chat_id=int(uid), text=ch, parse_mode="HTML")
+            except Exception as e:
+                logger.error(f"Evening to {uid} failed: {e}")
 
 
 def build_weekly(context):
@@ -3331,6 +3803,7 @@ def build_weekly(context):
     if db:
         avg = sum(t - p["start_ts"] for p in db.values()) / len(db)
         lines.append(f"📱 Зараз у роботі: {len(db)} · середній час: {fmt_dur(avg)} · довго: {sum(1 for p in db.values() if is_long(p, t))}")
+    lines += ["", stage_stats_text(context)]
     return "\n".join(lines)
 
 
@@ -3347,7 +3820,7 @@ async def send_weekly(app):
 
 
 async def send_backup(app):
-    keys = ("users", "cabinet", "phones", "phones_archive", "admins", "bad_imeis", "waiting_parts", "last_stock")
+    keys = ("users", "cabinet", "phones", "phones_archive", "admins", "bad_imeis", "waiting_parts", "last_stock", "stage_log")
     payload = {k: app.bot_data.get(k) for k in keys}
     data = json.dumps(payload, ensure_ascii=False, default=str, indent=1).encode("utf-8")
     bio = io.BytesIO(data)
@@ -3366,14 +3839,17 @@ async def scheduler_loop(app):
             sched = app.bot_data.setdefault("sched", {})
             today = now.strftime("%Y-%m-%d")
 
-            def due(key, hour, weekday=None):
+            def due(key, hour, weekday=None, window=4):
                 if weekday is not None and now.weekday() != weekday:
                     return False
                 t = now.replace(hour=hour, minute=0, second=0, microsecond=0)
-                return t <= now < t + _dt.timedelta(hours=4) and sched.get(key) != today
+                return t <= now < t + _dt.timedelta(hours=window) and sched.get(key) != today
             if due("morning", 11):
                 sched["morning"] = today
                 await send_morning(app)
+            if due("evening", 17, window=2):
+                sched["evening"] = today
+                await send_evening(app)
             if due("weekly", 12, weekday=0):
                 sched["weekly"] = today
                 await send_weekly(app)
@@ -3462,7 +3938,9 @@ def main():
     app.add_handler(MessageHandler(filters.ChatType.PRIVATE & (filters.TEXT | filters.PHOTO | filters.VIDEO), approval_router), group=-1)
     app.add_handler(MessageHandler(filters.ChatType.PRIVATE & (filters.TEXT | filters.PHOTO | filters.Document.ALL), cabinet_router), group=-2)
     app.add_handler(MessageHandler(filters.ChatType.PRIVATE & filters.REPLY & ~filters.COMMAND, handle_worker_followup), group=-3)
+    app.add_handler(CallbackQueryHandler(phone_master_callback, pattern="^ph_"))
     app.add_handler(CallbackQueryHandler(cab_phone_callback, pattern=PHONE_CB_RE))
+    app.add_handler(MessageHandler(filters.TEXT & filters.Regex("Проставлення майстра"), assign_menu))
     app.add_handler(CallbackQueryHandler(cab_callback, pattern="^cab_"))
     app.add_handler(MessageHandler(filters.TEXT & filters.Regex("Телефони в роботі"), my_phones))
     app.add_handler(MessageHandler(filters.TEXT & filters.Regex("Передача на переклейку"), reglue_start))
